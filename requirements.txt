@@ -8,7 +8,9 @@ PySide6>=6.6.0
 opencv-python>=4.8.0
 mediapipe>=0.10.9
 
-# Deep Learning (ResNet-18 Eye Texture Verification)
+# Deep Learning (ConvNeXt-Tiny Vision Transformer Backbone & ResNet-18 Fallback)
+# For NVIDIA RTX 50-series Blackwell GPUs, install with:
+# pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu128
 torch>=2.0.0
 torchvision>=0.15.0
 

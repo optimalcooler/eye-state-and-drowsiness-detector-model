@@ -1,8 +1,23 @@
+# Environments & Bytecode
 .venv/
+venv/
+env/
 __pycache__/
 *.pyc
+*.pyo
 
-# Dataset images (84,900+ images - downloadable via links in readme.md)
+# Datasets (84,900+ images - downloadable via links in README.md)
+data/
 train/
 val/
 test/
+
+# Large Model Checkpoints (>100MB violates GitHub remote file limit)
+drowsiness_model_convnext.pth
+
+# OS & IDE artifacts
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

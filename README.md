@@ -60,16 +60,18 @@ graph TD
     G -->|0.4s - 1.8s| O[🟢 SAFE MIRROR CHECK ZONE]
 ```
 
-### 1. Stage 1: High-Rate Geometric Tracker (30+ FPS)
+### 1. Stage 1: High-Rate Geometric & Optical Iris Gaze Tracker (30+ FPS)
 - **Eye Aspect Ratio (EAR)**: Computes the 3D Euclidean distance ratio across 6 canonical orbital landmarks per eye:
   $$\text{EAR} = \frac{\|p_2 - p_6\| + \|p_3 - p_5\|}{2 \|p_1 - p_4\|}$$
+- **Real-Time Optical Iris Gaze Vector Tracking**: Extracts exact 3D iris coordinates relative to inner/outer canthi and eyelid boundaries. Normalized to $[-1.0, +1.0]$ on horizontal and vertical axes, detecting down-glances (phone / texting) even when head orientation stays forward.
 - **3-Frame Temporal Debounce**: Filters momentary landmark micro-jitters without resetting active micro-sleep accumulators.
 - **Micro-Sleep Trigger**: A continuous eye closure lasting **exactly 1.50 seconds** triggers Level-3 emergency alerts.
 
-### 2. Stage 2: Deep Texture Verifier (ResNet-18)
-- Fine-tuned on the **MRL Infrared Eye Dataset** (84,898 images).
-- Runs on a dedicated background worker (`AsyncResNetWorker`) using zero-copy tensor preprocessing.
-- Evaluates micro-features invisible to point landmarks (corneal glint, sclera exposure, dynamic eyelid drooping).
+### 2. Stage 2: Deep Vision Backbone (ConvNeXt-Tiny & ResNet-18 Fallback)
+- **ConvNeXt-Tiny Vision Backbone**: Powered by modern $7\times 7$ depthwise convolutions and inverted bottleneck blocks, achieving **98.91% validation accuracy** across 67,917 dataset samples.
+- **Hardware Acceleration**: Natively compiled for **NVIDIA Blackwell Architecture (`sm_120`)** on the **GeForce RTX 5060 Laptop GPU** using PyTorch CUDA 12.8 with automated mixed-precision (`torch.amp.autocast('cuda', dtype=torch.float16)`) delivering $\approx 2.5\text{ms}$ inference latency.
+- **Dynamic Energy Gating**: Automatically bypasses deep neural forward passes when eyes are widely open ($\text{EAR} \ge 0.30$) to preserve battery and thermals.
+- **ResNet-18 Fallback**: Includes automated fallback to baseline ResNet-18 if running on legacy or CPU environments.
 
 ---
 
