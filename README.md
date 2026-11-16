@@ -45,18 +45,18 @@ graph TD
         E --> G[Gaze Vector & Mirror Check Zone]
     end
     
-    subgraph Stage 2: Asynchronous ResNet-18 Texture Verifier
+    subgraph Stage 2: Asynchronous ConvNeXt-Tiny Deep Vision Verifier
         C -.->|Decoupled Worker Queue| H[OpenCV SIMD Crop & Normalization]
-        H --> I[PyTorch ResNet-18 Inference]
+        H --> I[PyTorch ConvNeXt-Tiny Inference]
         I -.->|Async Update| J[Confidence & Micro-Feature Score]
     end
     
-    F --> K{Closure Duration >= 1.50s?}
+    F --> K{Bilateral Closure >= 2.00s or PERCLOS > 35%?}
     G --> L{Off-Road Duration >= 1.80s?}
     
     K -->|YES| M[🚨 CRITICAL ACOUSTIC WARBLE ALARM]
     L -->|YES| M
-    K -->|NO: <1.5s| N[Calm Indicator / Blink Tracker]
+    K -->|NO: <2.0s| N[Calm Indicator / Blink Tracker]
     G -->|0.4s - 1.8s| O[🟢 SAFE MIRROR CHECK ZONE]
 ```
 
@@ -65,10 +65,10 @@ graph TD
   $$\text{EAR} = \frac{\|p_2 - p_6\| + \|p_3 - p_5\|}{2 \|p_1 - p_4\|}$$
 - **Real-Time Optical Iris Gaze Vector Tracking**: Extracts exact 3D iris coordinates relative to inner/outer canthi and eyelid boundaries. Normalized to $[-1.0, +1.0]$ on horizontal and vertical axes, detecting down-glances (phone / texting) even when head orientation stays forward.
 - **3-Frame Temporal Debounce**: Filters momentary landmark micro-jitters without resetting active micro-sleep accumulators.
-- **Micro-Sleep Trigger**: A continuous eye closure lasting **exactly 1.50 seconds** triggers Level-3 emergency alerts.
+- **Micro-Sleep Trigger**: A continuous bilateral eye closure lasting **$\ge 2.00$ seconds** or rolling PERCLOS $> 35\%$ triggers Level-3 emergency alerts.
 
 ### 2. Stage 2: Deep Vision Backbone (ConvNeXt-Tiny & ResNet-18 Fallback)
-- **ConvNeXt-Tiny Vision Backbone**: Powered by modern $7\times 7$ depthwise convolutions and inverted bottleneck blocks, achieving **98.91% validation accuracy** across 67,917 dataset samples.
+- **ConvNeXt-Tiny Vision Backbone**: Powered by modern $7\times 7$ depthwise convolutions and inverted bottleneck blocks, achieving **98.29% subject-disjoint test accuracy** and **99.17% recall** across completely unseen test subjects.
 - **Hardware Acceleration**: Natively compiled for **NVIDIA Blackwell Architecture (`sm_120`)** on the **GeForce RTX 5060 Laptop GPU** using PyTorch CUDA 12.8 with automated mixed-precision (`torch.amp.autocast('cuda', dtype=torch.float16)`) delivering $\approx 2.5\text{ms}$ inference latency.
 - **Dynamic Energy Gating**: Automatically bypasses deep neural forward passes when eyes are widely open ($\text{EAR} \ge 0.30$) to preserve battery and thermals.
 - **ResNet-18 Fallback**: Includes automated fallback to baseline ResNet-18 if running on legacy or CPU environments.
@@ -84,7 +84,7 @@ A common flaw in driver monitoring systems is sounding false alarms when the dri
 | **Normal Forward Driving** | $\pm 12^\circ$ centered | Continuous | `🟢 ROAD AHEAD` — Maximum Vigilance |
 | **Mirror Inspection** | Left/Right $\pm 18^\circ$ to $38^\circ$ | **$0.40\text{s} - 1.80\text{s}$** | `🟡 MIRROR CHECK` — Safe glance feedback, **0 alarms** |
 | **Off-Road Distraction** | Phone, passenger, lap, away | **$\ge 1.80\text{s}$** | `🔴 DISTRACTION ALARM` — Warning tone & visual pulse |
-| **Micro-Sleep Episode** | Eyelids closed ($EAR < 0.24$) | **$\ge 1.50\text{s}$** | `🚨 DANGER: FATIGUE CRITICAL` — Continuous acoustic warble |
+| **Micro-Sleep Episode** | Bilateral eyelids closed ($EAR < 0.24$ or ConvNeXt Closed) | **$\ge 2.00\text{s}$** | `🚨 DANGER: FATIGUE CRITICAL` — Continuous acoustic warble |
 
 > [!NOTE]
 > **Euro NCAP / NHTSA Guidelines**: Safe off-road glances for driving mirrors range between 0.5s to 1.5s. Sentinel AI sets the distraction threshold at **1.80 seconds**, ensuring safe driving glances never trigger nuisance warnings.
@@ -132,19 +132,87 @@ The eye verification classifier is trained on the **MRL Infrared Eye Images Data
 - **Sensor Conditions**: Captured across multiple optical sensors under variable illumination and night-vision IR conditions.
 - **Labels**: Binary classification — `Awake` (Open) vs. `Sleepy` (Closed).
 
-### Dataset Partitioning:
-| Partition | Awake Images | Sleepy Images | Total Images |
-| :--- | :--- | :--- | :--- |
-| **Train Set** | 25,770 | 25,167 | 50,937 |
-| **Validation Set** | 8,591 | 8,389 | 16,980 |
-| **Test Set** | 8,591 | 8,390 | 16,981 |
-| **Total** | **42,952** | **41,946** | **84,898** |
+### Subject-Independent Dataset Partitioning (Zero-Leakage):
+To prevent data contamination where a neural network memorizes individual driver facial features rather than eyelid biomechanics, all 84,898 images across 37 subjects were partitioned with **zero subject overlap** (`split_manifest.json`):
+
+| Partition | Unique Subjects | Open-Eyes (Awake) | Close-Eyes (Sleepy) | Total Images |
+| :--- | :--- | :--- | :--- | :--- |
+| **Train Set** | 25 subjects (`s0001`–`s0037` disjoint) | 28,625 | 26,705 | 55,330 |
+| **Validation Set** | 6 subjects | 11,023 | 8,616 | 19,639 |
+| **Test Set** | 6 unseen subjects (`s0005`, `s0009`, `s0017`, `s0018`, `s0025`, `s0026`) | 3,304 | 6,625 | 9,929 |
+| **Total** | **37 Unique Subjects** | **42,952** | **41,946** | **84,898** |
 
 ### Original Dataset Resources:
 - **Forked Dataset**: [Download Forked Dataset](http://mrl.cs.vsb.cz/data/eyedataset/mrlEyes_2018_01.zip)
 - **Original Dataset**: [Download Original MRL Eye Dataset](http://mrl.cs.vsb.cz/data/eyedataset/mrlEyes_2018_01.zip)
 - **Pupil Annotations**: [Download Pupil Annotations](http://mrl.cs.vsb.cz/data/eyedataset/pupil.txt)
 - **Author Reference**: [Radovan Fusek, MRL Laboratory](http://mrl.cs.vsb.cz//people/fusek/)
+
+---
+
+## 🏆 Empirical Benchmarks & Real-World Validation
+
+### 1. Subject-Disjoint Test Benchmark (ConvNeXt-Tiny)
+
+Evaluated on 9,929 test images from subjects **completely isolated** from the training distribution:
+
+```text
+2x2 Confusion Matrix ([[TN, FP], [FN, TP]]):
+[[ 3,189,    115 ],
+ [    55,  6,570 ]]
+```
+
+*(Positive Class = `Close-Eyes` (0), Negative Class = `Open-Eyes` (1))*
+
+| Metric | Score | Industrial Context / Analysis |
+| :--- | :--- | :--- |
+| **Overall Test Accuracy** | **`98.29%`** | Evaluated on 9,929 images across 6 never-before-seen subjects. |
+| **Precision (Close-Eyes)** | **`98.28%`** | $\frac{6,570}{6,570 + 115}$ — Only 3.48% false positive rate on open eyes (suppresses nuisance alarms). |
+| **Recall (Close-Eyes)** | **`99.17%`** | $\frac{6,570}{6,570 + 55}$ — Catches 99.17% of true closed eyes, essential for active collision avoidance. |
+| **CPU Latency (Batch Size = 1)** | **`25.05 ms`** | **`39.9 FPS`** throughput on standard laptop CPU across 500 timed passes (real-time capable without GPU). |
+
+#### Per-Subject Recall Breakdown on Unseen Subjects:
+| Subject ID | Total Close Images | Correctly Detected | Recall (`Close-Eyes`) |
+| :--- | :--- | :--- | :--- |
+| **`s0005`** | 708 | 697 | **98.45%** |
+| **`s0009`** | 363 | 355 | **97.80%** |
+| **`s0017`** | 1,319 | 1,319 | **100.00%** |
+| **`s0018`** | 3,689 | 3,665 | **99.35%** |
+| **`s0025`** | 137 | 132 | **96.35%** |
+| **`s0026`** | 409 | 402 | **98.29%** |
+| **Aggregate** | **6,625** | **6,570** | **99.17%** |
+
+---
+
+### 2. 10-Minute Awake Session Benchmark (Live Webcam Validation)
+
+To rigorously validate the **Temporal Debouncing Engine** under real working conditions, an active **10-minute continuous live webcam session** was conducted via `test_rgb_webcam.py` during normal computer work:
+
+```text
+===========================================================================
+10-MINUTE AWAKE SESSION BENCHMARK COMPLETE
+===========================================================================
+Total Duration:        600.0s (10m 00s)
+Total Frames Analyzed: 6,313
+Debounced ALARM Count: 0 event(s)
+Max 60s PERCLOS:       16.7%
+Longest Eye Closure:   0.21s
+Verdict:               PERFECT (Zero false alarms during normal awake work)
+===========================================================================
+```
+
+#### Operational Insights:
+- **Zero False Alarms ($0\text{ events}$)**: Despite processing **6,313 real-time video frames**, the bilateral confirmation (`is_left_drowsy and is_right_drowsy`) completely eliminated nuisance alerts from single-eye glances, head tilts, and lighting shifts.
+- **Natural Blink Isolation**: Natural human eye blinks registered an average duration of $0.10\text{s} - 0.21\text{s}$. The longest observed closure was **$0.21\text{s}$**, comfortably beneath the **$2.00\text{s}$** micro-sleep alarm threshold.
+- **Controlled Rolling PERCLOS**: Rolling 60-second PERCLOS peaked at **$16.7\%$** during natural blink bursts, remaining well below the **$35.0\%$** sustained drowsiness threshold.
+
+---
+
+### 3. Interactive Calibration / RGB Sanity Mode (Press `r`)
+`test_rgb_webcam.py` features an interactive, keyboard-driven calibration protocol:
+- **Step 1 (Open Eyes)**: Press `r` then `o` to capture and classify 100 consecutive open-eye frames.
+- **Step 2 (Closed Eyes)**: Press `c` to capture and classify 100 consecutive closed-eye frames.
+- **Instant Live Verification**: Outputs a live $2\times 2$ Confusion Matrix and RGB Sanity Accuracy directly on the HUD and console, allowing instant validation in any lighting or camera setup.
 
 ---
 
@@ -250,12 +318,30 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 4. Launch Sentinel AI
+### 4. Launch Sentinel AI (Liquid-Chrome Cyber-HUD)
 ```bash
 # Launch the main Cyber-HUD application
 python yolo.py
 ```
 *(Alternatively: `python sentinel_ui.py`)*
+
+### 5. Launch Real-Time RGB Webcam Testing & Live Benchmarking
+```bash
+# Run real-time ConvNeXt-Tiny webcam detector with debouncing & evaluation modes
+python test_rgb_webcam.py
+```
+- Press **`r`**: Calibration / RGB Sanity Mode (captures 100 open + 100 closed frames $\to$ outputs $2\times 2$ Confusion Matrix & Accuracy).
+- Press **`s`**: Toggle 10-Minute Awake Session Mode (tracks debounced alarm events over 600 seconds).
+- Press **`q`** or **`ESC`**: Exit cleanly.
+
+### 6. Train or Re-Evaluate ConvNeXt-Tiny (Subject-Disjoint)
+```bash
+# Evaluate best checkpoint on unseen test subjects (s0005, s0009, s0017, s0018, s0025, s0026)
+python train_enhanced.py --eval_only
+
+# Or run full 3-epoch retraining on clean splits with FP16 AMP
+python train_enhanced.py --epochs 3
+```
 
 ---
 
@@ -263,17 +349,20 @@ python yolo.py
 
 ```text
 drowsiness-detector-model/
-├── drowsiness_model.pth     # Pre-trained deep ResNet-18 model weights (~42.7 MB)
-├── sentinel_engine.py       # Computer vision pipeline, FaceMesh, async ResNet & audio daemon
-├── sentinel_ui.py           # Futuristic Liquid-Chrome PySide6 desktop HUD interface
-├── yolo.py                  # Primary application entrypoint
-├── requirements.txt         # Pinned production dependencies
-├── train.py                 # ResNet-18 model training & validation script
-├── split_data.py            # Automated train/validation/test dataset split utility
-├── get_info.py              # Dataset inspection & metadata analysis
-├── labels.txt               # Class label definitions
-├── README.md                # System documentation
-└── .gitignore               # Ignored environments, cache, and raw image datasets
+├── drowsiness_model.pth          # Pre-trained deep ResNet-18 baseline weights (~42.7 MB)
+├── drowsiness_model_convnext.pth # High-accuracy ConvNeXt-Tiny weights (Subject-disjoint 98.29% accuracy)
+├── test_rgb_webcam.py            # Live webcam tester: temporal debouncing, RGB sanity mode & 10-min benchmark
+├── train_enhanced.py             # ConvNeXt-Tiny pipeline (AMP FP16, confusion matrix & latency profiling)
+├── split_mrl.py                  # Subject-independent dataset partitioning utility (zero overlap)
+├── split_manifest.json           # Train / Validation / Test subject assignment record
+├── evaluate_metrics.py           # Metrics generator (ROC curve, PR curve, confusion matrix)
+├── sentinel_engine.py            # Core engine: MediaPipe FaceMesh + bilateral ConvNeXt-Tiny + audio daemon
+├── sentinel_ui.py                # Futuristic Liquid-Chrome PySide6 avionic HUD interface
+├── yolo.py                       # Main application launcher
+├── requirements.txt              # Pinned production dependencies
+├── labels.txt                    # Class label definitions
+├── README.md                     # Comprehensive system documentation
+└── .gitignore                    # Excludes virtual environments, datasets, cache, and >100MB weights
 ```
 
 ---
