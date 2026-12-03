@@ -26,7 +26,7 @@ from sklearn.metrics import (
 import matplotlib.pyplot as plt
 
 
-def evaluate_model(weights_path: str = "drowsiness_model_convnext.pth", test_dir: str = "test", batch_size: int = 128):
+def evaluate_model(weights_path: str = "drowsiness_model_convnext.pth", test_dir: str = "data/mrl_clean/test", batch_size: int = 128):
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     print("=" * 70)
     print("SENTINEL AI // SCIENTIFIC EVALUATION SUITE")
@@ -58,12 +58,18 @@ def evaluate_model(weights_path: str = "drowsiness_model_convnext.pth", test_dir
 
     test_dataset = datasets.ImageFolder(test_dir, transform=test_transforms)
     test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True)
-    class_names = test_dataset.classes  # ['awake', 'sleepy']
-    print(f"Classes: {class_names} | Total Test Samples: {len(test_dataset):,}", flush=True)
+    class_names = test_dataset.classes  # e.g. ['Close-Eyes', 'Open-Eyes']
+    if "Close-Eyes" in class_names:
+        close_idx = class_names.index("Close-Eyes")
+    elif "sleepy" in class_names:
+        close_idx = class_names.index("sleepy")
+    else:
+        close_idx = 0
+    print(f"Classes: {class_names} (Positive/Closed index={close_idx}) | Total Test Samples: {len(test_dataset):,}", flush=True)
 
-    y_true = []
-    y_pred = []
-    y_scores = []  # Probability of class 1 ('sleepy')
+    y_true = []    # 1 = Close-Eyes (Positive), 0 = Open-Eyes (Negative)
+    y_pred = []    # 1 = Close-Eyes (Positive), 0 = Open-Eyes (Negative)
+    y_scores = []  # P(Close-Eyes)
 
     latencies = []
     is_cuda = (device.type == "cuda")
@@ -91,9 +97,9 @@ def evaluate_model(weights_path: str = "drowsiness_model_convnext.pth", test_dir
             probs = torch.softmax(outputs, dim=1)
             preds = torch.argmax(probs, dim=1)
 
-            y_true.extend(targets.cpu().numpy())
-            y_pred.extend(preds.cpu().numpy())
-            y_scores.extend(probs[:, 1].cpu().numpy())
+            y_true.extend((targets.cpu().numpy() == close_idx).astype(int))
+            y_pred.extend((preds.cpu().numpy() == close_idx).astype(int))
+            y_scores.extend(probs[:, close_idx].cpu().numpy())
 
             if (b_idx + 1) % 25 == 0 or (b_idx + 1) == total_batches:
                 processed = min((b_idx + 1) * batch_size, len(test_dataset))
@@ -138,7 +144,7 @@ def evaluate_model(weights_path: str = "drowsiness_model_convnext.pth", test_dir
     print(f"  True Positives (Sleepy correct):    {tp:,} ({tp/(fn+tp)*100:.2f}%)")
     print("-" * 70)
     print("\nFull Scikit-Learn Classification Report:")
-    print(classification_report(y_true, y_pred, target_names=class_names, digits=4))
+    print(classification_report(y_true, y_pred, target_names=["Open-Eyes (Awake)", "Close-Eyes (Sleepy)"], digits=4))
 
     # 4. Generate Publication Figures
     plt.style.use('dark_background')
@@ -158,11 +164,11 @@ def evaluate_model(weights_path: str = "drowsiness_model_convnext.pth", test_dir
 
     ax.set_xticks([0, 1])
     ax.set_yticks([0, 1])
-    ax.set_xticklabels(['Awake', 'Sleepy'], fontsize=11, weight='bold')
-    ax.set_yticklabels(['Awake', 'Sleepy'], fontsize=11, weight='bold')
+    ax.set_xticklabels(['Open-Eyes', 'Close-Eyes'], fontsize=11, weight='bold')
+    ax.set_yticklabels(['Open-Eyes', 'Close-Eyes'], fontsize=11, weight='bold')
     ax.set_xlabel('Predicted Label (Sentinel AI)', fontsize=12, labelpad=10)
     ax.set_ylabel('Ground Truth Label', fontsize=12, labelpad=10)
-    ax.set_title(f"ConvNeXt-Tiny Normalized Confusion Matrix\nAccuracy: {accuracy*100:.2f}% | Test Samples: {len(y_true):,}", fontsize=12, pad=16, weight='bold')
+    ax.set_title(f"ConvNeXt-Tiny Subject-Disjoint Confusion Matrix\nAccuracy: {accuracy*100:.2f}% | Unseen Test Samples: {len(y_true):,}", fontsize=11.5, pad=16, weight='bold')
     plt.tight_layout()
     cm_path = "confusion_matrix.png"
     plt.savefig(cm_path, dpi=300)

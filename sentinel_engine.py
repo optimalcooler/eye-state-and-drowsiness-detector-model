@@ -174,80 +174,203 @@ class AudioAlarmDaemon:
 
 
 # =====================================================================
+# TIME-WEIGHTED ROLLING PERCLOS TRACKER (O(1) Amortized)
+# =====================================================================
+
+class PerclosTracker:
+    """
+    Time-weighted rolling PERCLOS calculator over a monotonic time window.
+    Prevents startup false positives via a minimum coverage gate and avoids
+    frame-rate bias under variable FPS.
+    """
+    def __init__(self, window_sec: float = 60.0, min_coverage_sec: float = 30.0, max_dt: float = 0.25):
+        self.window_sec = window_sec
+        self.min_coverage_sec = min_coverage_sec
+        self.max_dt = max_dt
+        self._buf: collections.deque = collections.deque()  # (t_mono, dt, is_closed_float)
+        self._closed_time: float = 0.0
+        self._total_time: float = 0.0
+        self._last_t: Optional[float] = None
+
+    def update(self, t_mono: float, is_closed: bool) -> float:
+        if self._last_t is None:
+            dt = 0.0
+        else:
+            dt = min(max(t_mono - self._last_t, 0.0), self.max_dt)
+        self._last_t = t_mono
+
+        closed_val = 1.0 if is_closed else 0.0
+        self._buf.append((t_mono, dt, closed_val))
+        self._total_time += dt
+        self._closed_time += dt * closed_val
+
+        cutoff = t_mono - self.window_sec
+        while self._buf and self._buf[0][0] < cutoff:
+            _, old_dt, old_c = self._buf.popleft()
+            self._total_time = max(0.0, self._total_time - old_dt)
+            self._closed_time = max(0.0, self._closed_time - old_dt * old_c)
+
+        return self.value
+
+    @property
+    def ready(self) -> bool:
+        return self._total_time >= self.min_coverage_sec
+
+    @property
+    def value(self) -> float:
+        if self._total_time <= 1e-6:
+            return 0.0
+        return float(np.clip((self._closed_time / self._total_time) * 100.0, 0.0, 100.0))
+
+    def reset(self):
+        self._buf.clear()
+        self._closed_time = 0.0
+        self._total_time = 0.0
+        self._last_t = None
+
+
+# =====================================================================
+# SHARED IMAGE PREPROCESSING (MRL IR-DOMAIN ALIGNMENT & ASPECT RESIZE)
+# =====================================================================
+
+def preprocess_eye_crop(crop_bgr: np.ndarray, size: int = 224, clahe=None) -> np.ndarray:
+    """
+    Matches runtime RGB webcam crops to the MRL grayscale IR training domain:
+    BGR -> Grayscale -> CLAHE contrast normalization -> resize -> 3-channel gray.
+    Safe and effective for both RGB webcams and IR cameras.
+    """
+    if crop_bgr.ndim == 3 and crop_bgr.shape[2] == 3:
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = crop_bgr
+    if clahe is None:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+    gray = clahe.apply(gray)
+    gray = cv2.resize(gray, (size, size), interpolation=cv2.INTER_AREA)
+    return cv2.merge([gray, gray, gray])
+
+
+def downscale_preserving_aspect(frame: np.ndarray, max_side: int = 640) -> np.ndarray:
+    """Downscales a frame for MediaPipe FaceMesh without distorting 4:3 or 16:9 aspect ratios."""
+    h, w = frame.shape[:2]
+    long_side = max(h, w)
+    if long_side <= max_side:
+        return frame
+    scale = max_side / float(long_side)
+    new_w = max(2, int(round(w * scale)))
+    new_h = max(2, int(round(h * scale)))
+    return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+
+# =====================================================================
 # ASYNCHRONOUS DEEP-LEARNING INFERENCE WORKER (Non-Blocking)
 # =====================================================================
 
 class AsyncNeuralWorker:
     """
     Executes deep convolutional neural network asynchronously in a dedicated worker.
-    Dynamically loads state-of-the-art ConvNeXt-Tiny if trained, with graceful
-    fallback to ResNet-18. Uses CUDA FP16 Tensor Core acceleration when available.
+    Dynamically loads ConvNeXt-Tiny if trained, with model-aware class index fallback
+    to ResNet-18. Refuses to run random untrained weights and expires stale probabilities.
     """
-    def __init__(self, weights_path: str = "drowsiness_model.pth"):
+    def __init__(self, weights_path: str = "drowsiness_model.pth", prob_ttl_sec: float = 0.25):
         import os
         self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        self.model_type = "ResNet-18"
+        self.model = None
+        self.model_type = "None (EAR-Only Fallback)"
         self.weights_loaded = False
+        self.closed_idx = 0  # 0 for ConvNeXt ['Close-Eyes','Open-Eyes'], 1 for ResNet ['awake','sleepy']
+        self.prob_ttl_sec = prob_ttl_sec
 
         # Priority 1: Check for enhanced ConvNeXt-Tiny weights
         convnext_path = "drowsiness_model_convnext.pth"
         if os.path.exists(convnext_path):
             try:
-                self.model = models.convnext_tiny(weights=None)
-                in_feat = self.model.classifier[2].in_features
-                self.model.classifier[2] = nn.Linear(in_feat, 2)
+                m = models.convnext_tiny(weights=None)
+                in_feat = m.classifier[2].in_features
+                m.classifier[2] = nn.Linear(in_feat, 2)
                 state_dict = torch.load(convnext_path, map_location=self.device)
-                self.model.load_state_dict(state_dict)
+                m.load_state_dict(state_dict)
+                self.model = m
+                self.closed_idx = 0  # ['Close-Eyes', 'Open-Eyes']
                 self.model_type = "ConvNeXt-Tiny (Vision Transformer Backbone)"
                 self.weights_loaded = True
-                print(f"[Sentinel] Loaded modern {self.model_type} from {convnext_path}")
+                print(f"[Sentinel] Loaded modern {self.model_type} from {convnext_path} (closed_idx={self.closed_idx})")
             except Exception as e:
-                print(f"[Sentinel] Warning: Could not load ConvNeXt ({e}), trying fallback.")
+                print(f"[Sentinel] Warning: Could not load ConvNeXt ({e}), trying ResNet-18 fallback.")
 
-        # Priority 2: ResNet-18 fallback
-        if not self.weights_loaded:
-            self.model = models.resnet18(weights=None)
-            self.model.fc = nn.Linear(self.model.fc.in_features, 2)
-            if os.path.exists(weights_path):
-                try:
-                    state_dict = torch.load(weights_path, map_location=self.device)
-                    self.model.load_state_dict(state_dict)
-                    self.weights_loaded = True
-                    self.model_type = "ResNet-18"
-                    print(f"[Sentinel] Loaded ResNet-18 baseline from {weights_path}")
-                except Exception as e:
-                    print(f"[Sentinel] Warning: Could not load ResNet weights from {weights_path} ({e})")
+        # Priority 2: ResNet-18 fallback (legacy class order: 0=awake, 1=sleepy)
+        if not self.weights_loaded and os.path.exists(weights_path):
+            try:
+                m = models.resnet18(weights=None)
+                m.fc = nn.Linear(m.fc.in_features, 2)
+                state_dict = torch.load(weights_path, map_location=self.device)
+                m.load_state_dict(state_dict)
+                self.model = m
+                self.closed_idx = 1  # ['awake', 'sleepy']
+                self.weights_loaded = True
+                self.model_type = "ResNet-18"
+                print(f"[Sentinel] Loaded ResNet-18 fallback from {weights_path} (closed_idx={self.closed_idx})")
+            except Exception as e:
+                print(f"[Sentinel] Warning: Could not load ResNet weights from {weights_path} ({e})")
 
-        self.model.to(self.device)
-        self.model.eval()
-
-        if self.device.type == "cpu":
-            torch.set_num_threads(6)
+        if self.weights_loaded and self.model is not None:
+            self.model.to(self.device)
+            self.model.eval()
+            if self.device.type == "cpu":
+                torch.set_num_threads(6)
+            else:
+                print(f"[Sentinel] Accelerated on GPU: {torch.cuda.get_device_name(0)} (FP16 Tensor Cores Active)")
         else:
-            print(f"[Sentinel] Accelerated on GPU: {torch.cuda.get_device_name(0)} (FP16 Tensor Cores Active)")
+            print("[Sentinel] WARNING: No trained weights loaded — refusing to run random model (EAR-only mode).")
 
         self._queue = queue.Queue(maxsize=1)
-        self._latest_probs = (0.0, 0.0)
-        self._running = True
-        self._thread = threading.Thread(target=self._inference_loop, daemon=True)
-        self._thread.start()
+        self._lock = threading.Lock()
+        self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+        self._latest_result: Tuple[float, float, float] = (0.0, 0.0, 0.0)  # (p_l, p_r, t_mono)
+        self._error_count = 0
+        self._running = self.weights_loaded
+        self._thread: Optional[threading.Thread] = None
+        if self._running:
+            self._thread = threading.Thread(target=self._inference_loop, daemon=True)
+            self._thread.start()
 
     def submit_crops(self, crop_l: np.ndarray, crop_r: np.ndarray):
-        if crop_l.size == 0 or crop_r.size == 0:
+        if not self.weights_loaded or self.model is None:
+            return
+        if crop_l is None or crop_r is None or crop_l.size == 0 or crop_r.size == 0:
             return
         if self._queue.empty():
             try:
-                cl_res = cv2.resize(crop_l, (224, 224), interpolation=cv2.INTER_LINEAR)
-                cr_res = cv2.resize(crop_r, (224, 224), interpolation=cv2.INTER_LINEAR)
-                self._queue.put_nowait((cl_res, cr_res))
+                self._queue.put_nowait((crop_l.copy(), crop_r.copy()))
             except queue.Full:
                 pass
 
-    def get_latest_probs(self) -> Tuple[float, float]:
-        return self._latest_probs
+    def get_latest_probs(self) -> Optional[Tuple[float, float]]:
+        """Returns (p_l_closed, p_r_closed) if fresh within TTL, else None."""
+        if not self.weights_loaded:
+            return None
+        with self._lock:
+            p_l, p_r, t_ts = self._latest_result
+        if t_ts <= 0.0 or (time.monotonic() - t_ts) > self.prob_ttl_sec:
+            return None
+        return (p_l, p_r)
+
+    def reset(self):
+        """Expires cached probabilities and flushes pending crops (e.g., on face loss)."""
+        with self._lock:
+            self._latest_result = (0.0, 0.0, 0.0)
+        try:
+            while True:
+                self._queue.get_nowait()
+        except queue.Empty:
+            pass
 
     def stop(self):
+        if not self._running:
+            return
         self._running = False
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
 
     def _inference_loop(self):
         is_cuda = (self.device.type == "cuda")
@@ -258,9 +381,9 @@ class AsyncNeuralWorker:
                 continue
 
             try:
-                cl_rgb = cv2.cvtColor(cl_res, cv2.COLOR_BGR2RGB)
-                cr_rgb = cv2.cvtColor(cr_res, cv2.COLOR_BGR2RGB)
-                b_np = np.stack([cl_rgb, cr_rgb])
+                cl_proc = preprocess_eye_crop(cl_res, size=224, clahe=self._clahe)
+                cr_proc = preprocess_eye_crop(cr_res, size=224, clahe=self._clahe)
+                b_np = np.stack([cl_proc, cr_proc])
 
                 b_tensor = torch.from_numpy(b_np).permute(0, 3, 1, 2).float().div_(255.0)
                 b_tensor[:, 0].sub_(0.485).div_(0.229)
@@ -276,11 +399,14 @@ class AsyncNeuralWorker:
                         logits = self.model(b_tensor)
                     probs = torch.softmax(logits, dim=1)
 
-                p_l = float(probs[0, 0].item())
-                p_r = float(probs[1, 0].item())
-                self._latest_probs = (p_l, p_r)
-            except Exception:
-                pass
+                p_l = float(probs[0, self.closed_idx].item())
+                p_r = float(probs[1, self.closed_idx].item())
+                with self._lock:
+                    self._latest_result = (p_l, p_r, time.monotonic())
+            except Exception as e:
+                self._error_count += 1
+                if self._error_count <= 5 or self._error_count % 50 == 0:
+                    print(f"[Sentinel] CNN inference error (#{self._error_count}): {e!r}", flush=True)
 
 
 # =====================================================================
@@ -322,14 +448,25 @@ class SentinelPipelineWorker(QThread):
         self.head_away_start_time: Optional[float] = None
         self.distraction_event_count: int = 0
 
-        # Temporal Tracking with Debounce Grace Frames
+        # Temporal Tracking with Debounce Grace Frames (Monotonic Clock)
         self.closure_start_time: Optional[float] = None
+        self.last_closed_ts: Optional[float] = None
         self.consecutive_open_frames = 0
         self.total_blinks: int = 0
         self.blink_timestamps = collections.deque(maxlen=100)
         self.microsleep_count: int = 0
-        self.perclos_history = collections.deque(maxlen=2400)
-        self.session_start_time = time.time()
+        self.perclos_tracker = PerclosTracker(window_sec=self.perclos_window_sec, min_coverage_sec=30.0)
+        self.last_perclos_pct: float = 0.0
+        self._perclos_alarm_latched: bool = False
+        self._last_perclos_alarm_time: float = -999.0
+        self._audio_hold_until: float = 0.0
+        self.session_start_mono = time.monotonic()
+
+        # Face-Loss Grace & Escalation Tracking
+        self.FACE_LOSS_GRACE_SEC = 0.50
+        self.FACE_LOSS_ALARM_SEC = 2.00
+        self.face_lost_since: Optional[float] = None
+        self._drowsy_before_face_loss: bool = False
 
         # Oral Fatigue (Yawn) & Head Droop Modeling
         self.mar_threshold = 0.58
@@ -337,6 +474,7 @@ class SentinelPipelineWorker(QThread):
         self.yawn_start_time: Optional[float] = None
         self.yawn_count = 0
         self.head_nod_start_time: Optional[float] = None
+        self._head_nod_counted: bool = False
         self.head_droop_count = 0
 
         # Optical Iris Gaze Tracking & Reference Calibration
@@ -345,6 +483,16 @@ class SentinelPipelineWorker(QThread):
         self._pending_gaze_calib = False
         self._gaze_smoother_h = 0.0
         self._gaze_smoother_v = 0.0
+        self._last_frame_mono: Optional[float] = None
+
+        # Per-User Auto-EAR Calibration & Per-Eye Hysteresis
+        self._open_ear_baseline: float = 0.34
+        self._ear_calib_samples: Optional[List[float]] = []
+        self._ear_calib_start_mono: Optional[float] = None
+        self._ear_calib_duration_sec: float = 12.0
+        self._user_ear_override: bool = False
+        self._left_eye_drowsy_state: bool = False
+        self._right_eye_drowsy_state: bool = False
 
         # Initialize Asynchronous Neural Engine & Audio Daemon
         self.neural_engine = AsyncNeuralWorker(self.weights_path)
@@ -355,15 +503,20 @@ class SentinelPipelineWorker(QThread):
     def update_sensitivity(self, ear_thresh: float, resnet_thresh: float, warning_sec: float, critical_sec: float, distraction_sec: float = 1.80):
         with self.mutex:
             self.ear_threshold = ear_thresh
+            self._user_ear_override = True
+            self._ear_calib_samples = None
             self.resnet_threshold = resnet_thresh
             self.warning_closure_sec = warning_sec
             self.critical_closure_sec = critical_sec
             self.distraction_threshold_sec = distraction_sec
 
     def calibrate_gaze(self):
-        """Signals worker to recalibrate center resting gaze on next valid frame."""
+        """Signals worker to recalibrate center resting gaze and restart EAR baseline calibration."""
         with self.mutex:
             self._pending_gaze_calib = True
+            self._user_ear_override = False
+            self._ear_calib_samples = []
+            self._ear_calib_start_mono = None
 
     def set_muted(self, muted: bool):
         self.audio.set_muted(muted)
@@ -371,20 +524,28 @@ class SentinelPipelineWorker(QThread):
     def test_audio(self):
         self.audio.test_alarm()
 
-    def run(self):
-        cap = cv2.VideoCapture(self.camera_index)
+    def _open_camera(self) -> cv2.VideoCapture:
+        import os
+        cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(self.camera_index)
         if not cap.isOpened():
-            cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
-        
+            cap = cv2.VideoCapture(self.camera_index)
+        if cap.isOpened():
+            try:
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            except Exception:
+                pass
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
+            cap.set(cv2.CAP_PROP_FPS, 30)
+        return cap
+
+    def run(self):
+        cap = self._open_camera()
         if not cap.isOpened():
             self.error_signal.emit(f"Failed to initialize Camera index {self.camera_index}")
             return
-
-        try:
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
-        cap.set(cv2.CAP_PROP_FPS, 30)
 
         # Initialize MediaPipe FaceMesh
         mp_face_mesh = mp.solutions.face_mesh
@@ -396,44 +557,60 @@ class SentinelPipelineWorker(QThread):
         )
 
         self._running = True
-        self.session_start_time = time.time()
-        prev_frame_time = time.time()
+        self.session_start_mono = time.monotonic()
+        prev_frame_mono = self.session_start_mono
         fps_smoother = 30.0
+        consecutive_read_failures = 0
 
         while self._running:
             t_cap_start = time.perf_counter()
             ret, frame = cap.read()
-            if not ret:
-                time.sleep(0.01)
+            now_mono = time.monotonic()
+            t_cap_end = time.perf_counter()
+
+            if not ret or frame is None or frame.size == 0:
+                consecutive_read_failures += 1
+                if consecutive_read_failures == 30:
+                    self.error_signal.emit("Camera stream lost — attempting reconnect...")
+                    cap.release()
+                    time.sleep(0.5)
+                    if not self._running:
+                        break
+                    cap = self._open_camera()
+                    consecutive_read_failures = 0
+                else:
+                    time.sleep(0.01)
                 continue
+            consecutive_read_failures = 0
 
             frame = cv2.flip(frame, 1)
             h, w, c = frame.shape
-            t_cap_end = time.perf_counter()
 
-            # Fast MediaPipe tracking on proxy downscaled tensor
+            # Fast MediaPipe tracking on aspect-ratio-preserving proxy downscale
             t_inf_start = time.perf_counter()
-            small_frame = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_LINEAR)
+            small_frame = downscale_preserving_aspect(frame, max_side=640)
             rgb_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
             results = face_mesh.process(rgb_small)
 
+            dt = max(now_mono - prev_frame_mono, 1e-4)
+            prev_frame_mono = now_mono
+            alpha_fps = 1.0 - math.exp(-dt / 0.35)
+            fps_smoother = (1.0 - alpha_fps) * fps_smoother + alpha_fps * (1.0 / dt)
+
             telemetry = TelemetrySnapshot(
                 timestamp=time.time(),
-                session_elapsed_sec=time.time() - self.session_start_time,
+                fps=round(fps_smoother, 1),
+                session_elapsed_sec=now_mono - self.session_start_mono,
                 latency_capture_ms=(t_cap_end - t_cap_start) * 1000.0
             )
 
-            now = time.time()
-            instant_fps = 1.0 / max(now - prev_frame_time, 1e-5)
-            prev_frame_time = now
-            fps_smoother = 0.85 * fps_smoother + 0.15 * instant_fps
-            telemetry.fps = round(fps_smoother, 1)
-
             if results.multi_face_landmarks:
+                self.face_lost_since = None
+                self._drowsy_before_face_loss = False
                 landmarks = results.multi_face_landmarks[0].landmark
-                self._analyze_facial_telemetry(frame, landmarks, w, h, telemetry)
+                self._analyze_facial_telemetry(frame, landmarks, w, h, telemetry, now_mono, dt)
             else:
-                self._handle_no_face_detected(telemetry)
+                self._handle_no_face_detected(telemetry, now_mono)
 
             t_inf_end = time.perf_counter()
             telemetry.latency_inference_ms = (t_inf_end - t_inf_start) * 1000.0
@@ -451,9 +628,10 @@ class SentinelPipelineWorker(QThread):
 
     def stop(self):
         self._running = False
-        self.neural_engine.stop()
         self.audio.stop()
-        self.wait(1500)
+        if not self.wait(2500):
+            print("[Sentinel] Warning: Capture thread did not exit within 2.5s timeout.", flush=True)
+        self.neural_engine.stop()
 
     # -----------------------------------------------------------------
     # PIPELINE MATHEMATICS & GEOMETRY
@@ -488,7 +666,7 @@ class SentinelPipelineWorker(QThread):
         d_h = np.linalg.norm(p61 - p291) + 1e-6
         return float((d_v1 + d_v2 + d_v3) / (2.0 * d_h))
 
-    def _extract_eye_crop(self, frame, landmarks, indices, w: int, h: int, pad_scale: float = 0.55):
+    def _extract_eye_crop(self, frame, landmarks, indices, w: int, h: int, pad_scale: float = 0.22):
         xs = [int(landmarks[idx].x * w) for idx in indices]
         ys = [int(landmarks[idx].y * h) for idx in indices]
         min_x, max_x = min(xs), max(xs)
@@ -568,11 +746,85 @@ class SentinelPipelineWorker(QThread):
 
         return l_gh, l_gv, r_gh, r_gv
 
-    def _analyze_facial_telemetry(self, frame, landmarks, w: int, h: int, telemetry: TelemetrySnapshot):
-        # 1. Geometric EAR
+    @staticmethod
+    def _fuse_eye_drowsy(
+        ear: float,
+        prob_sleep: float,
+        has_fresh_cnn: bool,
+        open_baseline: float,
+        ear_thresh: float,
+        is_looking_down: bool,
+        prev_drowsy: bool,
+    ) -> bool:
+        """
+        Weighted geometric-EAR + CNN fusion with per-eye hysteresis and downward-glance guard.
+        Avoids additive false positives of pure OR fusion and prevents reading/phone glances
+        from triggering false microsleep closures.
+        """
+        ear_span = max(open_baseline - (ear_thresh * 0.65), 0.05)
+        ear_close_score = float(np.clip((open_baseline - ear) / ear_span, 0.0, 1.0))
+
+        if has_fresh_cnn:
+            if is_looking_down:
+                # Looking down naturally lowers upper eyelid / EAR; require CNN confirmation
+                score = 0.25 * ear_close_score + 0.75 * prob_sleep
+                if prob_sleep < 0.45:
+                    score = min(score, 0.45)
+            else:
+                score = 0.50 * ear_close_score + 0.50 * prob_sleep
+        else:
+            score = ear_close_score
+
+        return (score >= 0.40) if prev_drowsy else (score >= 0.60)
+
+    def _analyze_facial_telemetry(
+        self,
+        frame,
+        landmarks,
+        w: int,
+        h: int,
+        telemetry: TelemetrySnapshot,
+        now: float,
+        dt: float,
+    ):
+        with self.mutex:
+            ear_threshold = self.ear_threshold
+            open_ear_baseline = self._open_ear_baseline
+            warning_closure_sec = self.warning_closure_sec
+            critical_closure_sec = self.critical_closure_sec
+            distraction_threshold_sec = self.distraction_threshold_sec
+
+        # 1. Geometric EAR & Head Pose (computed early for auto-calibration and downward-glance guard)
         ear_l = self._calculate_ear(landmarks, self.SCREEN_LEFT_EYE_INDICES, w, h)
         ear_r = self._calculate_ear(landmarks, self.SCREEN_RIGHT_EYE_INDICES, w, h)
         avg_ear = (ear_l + ear_r) / 2.0
+
+        pitch, yaw, roll = self._estimate_head_pose(landmarks, w, h)
+        telemetry.head_pitch = round(pitch, 1)
+        telemetry.head_yaw = round(yaw, 1)
+        telemetry.head_roll = round(roll, 1)
+
+        # 1b. Per-User EAR Auto-Calibration (first 12s of forward open-eye tracking)
+        if self._ear_calib_samples is not None and not self._user_ear_override:
+            if self._ear_calib_start_mono is None:
+                self._ear_calib_start_mono = now
+            if avg_ear > 0.14 and abs(yaw) < 18.0 and pitch < 15.0:
+                self._ear_calib_samples.append(avg_ear)
+            if (now - self._ear_calib_start_mono) >= self._ear_calib_duration_sec:
+                if len(self._ear_calib_samples) >= 40:
+                    open_ear = float(np.percentile(self._ear_calib_samples, 70))
+                    new_thresh = float(np.clip(0.65 * open_ear, 0.15, 0.28))
+                    with self.mutex:
+                        self._open_ear_baseline = max(open_ear, new_thresh + 0.06)
+                        self.ear_threshold = new_thresh
+                        ear_threshold = new_thresh
+                        open_ear_baseline = self._open_ear_baseline
+                    print(
+                        f"[Sentinel] Per-User EAR Auto-Calibrated: "
+                        f"open_baseline={open_ear:.3f}, threshold={new_thresh:.3f}",
+                        flush=True,
+                    )
+                self._ear_calib_samples = None
 
         # 2. Pupil/Iris locations
         num_landmarks = len(landmarks)
@@ -588,31 +840,37 @@ class SentinelPipelineWorker(QThread):
             p1, p4 = self.SCREEN_RIGHT_EYE_INDICES[0], self.SCREEN_RIGHT_EYE_INDICES[3]
             r_iris = (int((landmarks[p1].x + landmarks[p4].x) * 0.5 * w), int((landmarks[p1].y + landmarks[p4].y) * 0.5 * h))
 
-        # 3. Optical Iris Gaze Tracking & Reference Calibration
+        # 3. Optical Iris Gaze Tracking (Suppressed when eyes are closed to prevent false gaze saturation)
         l_gh, l_gv, r_gh, r_gv = self._calculate_eye_gaze_offsets(landmarks, w, h)
         raw_gaze_h = (l_gh + r_gh) / 2.0
         raw_gaze_v = (l_gv + r_gv) / 2.0
 
-        if self._pending_gaze_calib and (avg_ear > 0.22):
+        eyes_open_for_gaze = min(ear_l, ear_r) > (0.80 * ear_threshold)
+
+        if self._pending_gaze_calib and eyes_open_for_gaze:
             with self.mutex:
                 self.calib_gaze_h = raw_gaze_h
                 self.calib_gaze_v = raw_gaze_v
                 self._pending_gaze_calib = False
                 print(f"[Sentinel] Road Gaze Baseline Calibrated: H={self.calib_gaze_h:.2f}, V={self.calib_gaze_v:.2f}")
 
-        gaze_h = raw_gaze_h - self.calib_gaze_h
-        gaze_v = raw_gaze_v - self.calib_gaze_v
+        if eyes_open_for_gaze:
+            gaze_h = raw_gaze_h - self.calib_gaze_h
+            gaze_v = raw_gaze_v - self.calib_gaze_v
+            # Time-constant EMA (FPS-invariant, tau = 120ms)
+            alpha_gaze = 1.0 - math.exp(-min(dt, 0.25) / 0.12)
+            self._gaze_smoother_h = (1.0 - alpha_gaze) * self._gaze_smoother_h + alpha_gaze * gaze_h
+            self._gaze_smoother_v = (1.0 - alpha_gaze) * self._gaze_smoother_v + alpha_gaze * gaze_v
 
-        # Low-pass filter for smooth cockpit HUD movement
-        self._gaze_smoother_h = 0.75 * self._gaze_smoother_h + 0.25 * gaze_h
-        self._gaze_smoother_v = 0.75 * self._gaze_smoother_v + 0.25 * gaze_v
         smooth_gh = float(np.clip(self._gaze_smoother_h, -1.0, 1.0))
         smooth_gv = float(np.clip(self._gaze_smoother_v, -1.0, 1.0))
 
         telemetry.eye_gaze_h = round(smooth_gh, 2)
         telemetry.eye_gaze_v = round(smooth_gv, 2)
 
-        if smooth_gv > 0.45:
+        if not eyes_open_for_gaze:
+            telemetry.eye_gaze_sector = "EYES CLOSED"
+        elif smooth_gv > 0.45:
             telemetry.eye_gaze_sector = "LOOKING DOWN (PHONE)"
         elif smooth_gh < -0.32:
             telemetry.eye_gaze_sector = "L-MIRROR"
@@ -621,21 +879,36 @@ class SentinelPipelineWorker(QThread):
         else:
             telemetry.eye_gaze_sector = "FORWARD ROAD"
 
-        # 4. Eye crops for Asynchronous Deep Learning with Adaptive Gating
+        # 4. Eye crops for Asynchronous Deep Learning with Freshness TTL & Weighted Fusion
         crop_l, box_l = self._extract_eye_crop(frame, landmarks, self.SCREEN_LEFT_EYE_INDICES, w, h)
         crop_r, box_r = self._extract_eye_crop(frame, landmarks, self.SCREEN_RIGHT_EYE_INDICES, w, h)
 
-        if (ear_l < 0.30 or ear_r < 0.30) or (getattr(self, '_loop_counter', 0) % 12 == 0):
+        if (ear_l < 0.30 or ear_r < 0.30) or (getattr(self, '_loop_counter', 0) % 4 == 0):
             self.neural_engine.submit_crops(crop_l, crop_r)
         self._loop_counter = getattr(self, '_loop_counter', 0) + 1
 
-        prob_l_sleep, prob_r_sleep = self.neural_engine.get_latest_probs()
+        latest_probs = self.neural_engine.get_latest_probs()
+        if latest_probs is not None:
+            prob_l_sleep, prob_r_sleep = latest_probs
+            has_fresh_cnn = True
+        else:
+            prob_l_sleep, prob_r_sleep = 0.0, 0.0
+            has_fresh_cnn = False
 
-        aperture_l = int(np.clip((ear_l / 0.35) * 100, 0, 100))
-        aperture_r = int(np.clip((ear_r / 0.35) * 100, 0, 100))
+        aperture_l = int(np.clip((ear_l / max(open_ear_baseline, 0.20)) * 100, 0, 100))
+        aperture_r = int(np.clip((ear_r / max(open_ear_baseline, 0.20)) * 100, 0, 100))
 
-        is_left_drowsy = (ear_l < self.ear_threshold) or (prob_l_sleep > self.resnet_threshold)
-        is_right_drowsy = (ear_r < self.ear_threshold) or (prob_r_sleep > self.resnet_threshold)
+        is_downward_glance = (pitch > 15.0) or (eyes_open_for_gaze and smooth_gv > 0.38)
+        is_left_drowsy = self._fuse_eye_drowsy(
+            ear_l, prob_l_sleep, has_fresh_cnn, open_ear_baseline, ear_threshold,
+            is_downward_glance, self._left_eye_drowsy_state,
+        )
+        is_right_drowsy = self._fuse_eye_drowsy(
+            ear_r, prob_r_sleep, has_fresh_cnn, open_ear_baseline, ear_threshold,
+            is_downward_glance, self._right_eye_drowsy_state,
+        )
+        self._left_eye_drowsy_state = is_left_drowsy
+        self._right_eye_drowsy_state = is_right_drowsy
 
         telemetry.left_eye = EyeMetric(
             state="DROWSY" if is_left_drowsy else "AWAKE",
@@ -662,18 +935,12 @@ class SentinelPipelineWorker(QThread):
         telemetry.confidence_pct = int(np.clip((prob_l_sleep + prob_r_sleep) / 2.0 * 100, 0, 100))
 
         # 5. FUSED ATTENTION & DISTRACTION VS. MIRROR CHECK
-        pitch, yaw, roll = self._estimate_head_pose(landmarks, w, h)
-        telemetry.head_pitch = round(pitch, 1)
-        telemetry.head_yaw = round(yaw, 1)
-        telemetry.head_roll = round(roll, 1)
-
-        now = time.time()
-
         # Head turned away or tilted far down/up
         is_head_away = (abs(yaw) > 28.0) or (pitch > 22.0) or (pitch < -26.0)
 
-        # Eyeballs looking away (side glance or looking down at phone/lap while head is straight)
-        is_eyes_away = (abs(smooth_gh) > 0.38) or (smooth_gv > 0.45)
+        # Eyeballs looking away ONLY evaluated when eyes are actually open (fixes M5)
+        is_eyes_away = eyes_open_for_gaze and ((abs(smooth_gh) > 0.38) or (smooth_gv > 0.45))
+        is_looking_down = (pitch > 22.0) or (eyes_open_for_gaze and smooth_gv > 0.45)
 
         is_looking_away = is_head_away or is_eyes_away
 
@@ -683,7 +950,7 @@ class SentinelPipelineWorker(QThread):
             dist_dur = now - self.head_away_start_time
             telemetry.distraction_duration = round(dist_dur, 2)
 
-            if dist_dur >= self.distraction_threshold_sec:
+            if dist_dur >= distraction_threshold_sec:
                 if is_eyes_away and not is_head_away:
                     telemetry.distraction_state = "EYE GAZE OFF-ROAD"
                     telemetry.is_eye_distracted = True
@@ -692,8 +959,8 @@ class SentinelPipelineWorker(QThread):
                     telemetry.is_eye_distracted = False
                 telemetry.is_distracted = True
             elif dist_dur >= 0.40:
-                # Driver is checking side/rear mirrors or dashboard (healthy behavior)
-                telemetry.distraction_state = "MIRROR CHECK"
+                # Only label horizontal checks as MIRROR CHECK; downward glances are phone/lap
+                telemetry.distraction_state = "LOOKING DOWN (PHONE)" if is_looking_down else "MIRROR CHECK"
                 telemetry.is_distracted = False
                 telemetry.is_eye_distracted = False
             else:
@@ -703,7 +970,7 @@ class SentinelPipelineWorker(QThread):
         else:
             if self.head_away_start_time is not None:
                 past_dur = now - self.head_away_start_time
-                if past_dur >= self.distraction_threshold_sec:
+                if past_dur >= distraction_threshold_sec:
                     self.distraction_event_count += 1
                 self.head_away_start_time = None
             telemetry.distraction_duration = 0.0
@@ -720,38 +987,52 @@ class SentinelPipelineWorker(QThread):
             self.consecutive_open_frames = 0
             if self.closure_start_time is None:
                 self.closure_start_time = now
+            self.last_closed_ts = now
             closure_dur = now - self.closure_start_time
             telemetry.closure_duration = round(closure_dur, 2)
             telemetry.is_closed = True
-            self.perclos_history.append((now, 1.0))
+            self.perclos_tracker.update(now, True)
         else:
             self.consecutive_open_frames += 1
+            # Log actual open state to PERCLOS so grace frames don't bias PERCLOS upward
+            self.perclos_tracker.update(now, False)
             if self.closure_start_time is not None:
                 if self.consecutive_open_frames <= 3:
                     closure_dur = now - self.closure_start_time
                     telemetry.closure_duration = round(closure_dur, 2)
                     telemetry.is_closed = True
-                    self.perclos_history.append((now, 1.0))
                 else:
-                    past_dur = now - self.closure_start_time
-                    if 0.08 <= past_dur < self.warning_closure_sec:
+                    end_ts = self.last_closed_ts if self.last_closed_ts is not None else now
+                    past_dur = max(0.0, end_ts - self.closure_start_time)
+                    if 0.08 <= past_dur < warning_closure_sec:
                         self.total_blinks += 1
                         self.blink_timestamps.append(now)
-                    elif past_dur >= self.critical_closure_sec:
+                    elif past_dur >= critical_closure_sec:
                         self.microsleep_count += 1
                     self.closure_start_time = None
+                    self.last_closed_ts = None
                     telemetry.closure_duration = 0.0
                     telemetry.is_closed = False
-                    self.perclos_history.append((now, 0.0))
             else:
                 telemetry.closure_duration = 0.0
                 telemetry.is_closed = False
-                self.perclos_history.append((now, 0.0))
 
-        # 6. PERCLOS & BPM
-        window_cutoff = now - self.perclos_window_sec
-        recent_samples = [val for (t, val) in self.perclos_history if t >= window_cutoff]
-        telemetry.perclos_pct = round((sum(recent_samples) / len(recent_samples)) * 100.0, 1) if recent_samples else 0.0
+        # 6b. TIME-WEIGHTED PERCLOS & BPM
+        perclos_pct = round(self.perclos_tracker.value, 1)
+        telemetry.perclos_pct = perclos_pct
+        self.last_perclos_pct = perclos_pct
+
+        # PERCLOS alarm latch with warm-up coverage gate, hysteresis (<28% clear), and 30s cooldown
+        perclos_audio_trigger = False
+        if self.perclos_tracker.ready:
+            if perclos_pct > 35.0 and (now - self._last_perclos_alarm_time) >= 30.0:
+                self._perclos_alarm_latched = True
+                self._last_perclos_alarm_time = now
+                perclos_audio_trigger = True
+            elif self._perclos_alarm_latched and perclos_pct < 28.0:
+                self._perclos_alarm_latched = False
+        else:
+            self._perclos_alarm_latched = False
 
         bpm_cutoff = now - 60.0
         recent_blinks = [t for t in self.blink_timestamps if t >= bpm_cutoff]
@@ -781,79 +1062,127 @@ class SentinelPipelineWorker(QThread):
 
         telemetry.yawn_count = self.yawn_count
 
-        # 8. HEAD NODDING / DROOP DETECTION
+        # 8. HEAD NODDING / DROOP DETECTION (Falling-Edge Counted)
         if pitch > 22.0:
             if self.head_nod_start_time is None:
                 self.head_nod_start_time = now
             nod_dur = now - self.head_nod_start_time
-            if nod_dur >= 1.20:
+            if nod_dur >= 1.20 and not self._head_nod_counted:
                 self.head_droop_count += 1
-                self.head_nod_start_time = None
-        else:
+                self._head_nod_counted = True
+        elif pitch <= 18.0:
             self.head_nod_start_time = None
+            self._head_nod_counted = False
         telemetry.head_droop_count = self.head_droop_count
 
         # 9. COMPOSITE DRIVER FATIGUE SCORE (Euro NCAP / Industrial DMS Formula)
-        # Fatigue Index = w1*PERCLOS + w2*ClosureDuration + w3*YawnFrequency + w4*HeadDroop + w5*Distraction
-        perclos_w = min(telemetry.perclos_pct, 100.0) * 0.35
-        closure_w = min(telemetry.closure_duration / 2.0, 1.0) * 35.0
+        effective_perclos = telemetry.perclos_pct if self.perclos_tracker.ready else 0.0
+        perclos_w = min(effective_perclos, 100.0) * 0.35
+        closure_w = min(telemetry.closure_duration / max(critical_closure_sec, 0.5), 1.0) * 35.0
         yawn_w = min(self.yawn_count * 10.0 + (18.0 if telemetry.is_yawning else 0.0), 30.0)
         nod_w = min(self.head_droop_count * 15.0 + (15.0 if pitch > 20.0 else 0.0), 25.0)
-        dist_w = min(telemetry.distraction_duration / 1.8, 1.0) * 20.0 if telemetry.distraction_state == "DISTRACTED" else 0.0
+        dist_w = min(telemetry.distraction_duration / max(distraction_threshold_sec, 0.5), 1.0) * 20.0 if telemetry.distraction_state == "DISTRACTED" else 0.0
 
         raw_index = int(np.clip(perclos_w + closure_w + yawn_w + nod_w + dist_w, 0, 100))
         telemetry.composite_fatigue_score = raw_index
         telemetry.fatigue_score = round(raw_index / 100.0, 2)
 
         # Fatigue Tiers: ALERT (0-39) | MODERATE (40-69) | CRITICAL (70-100)
-        if raw_index >= 70 or telemetry.closure_duration >= self.critical_closure_sec or telemetry.distraction_duration >= self.distraction_threshold_sec:
+        if raw_index >= 70 or telemetry.closure_duration >= critical_closure_sec or telemetry.distraction_duration >= distraction_threshold_sec:
             telemetry.fatigue_tier = "CRITICAL"
         elif raw_index >= 40 or self.yawn_count >= 2 or telemetry.is_yawning:
             telemetry.fatigue_tier = "MODERATE"
         else:
             telemetry.fatigue_tier = "ALERT"
 
-        # 10. MULTI-HAZARD ALARM TRIGGERING
-        # 1) Micro-sleep Hazard: Eyes closed >= 2.0s OR PERCLOS > 35%
-        # 2) Prolonged Distraction Hazard: Head turned away >= 1.80s
+        # 10. MULTI-HAZARD ALARM TRIGGERING WITH HYSTERESIS
+        # 1) Micro-sleep Hazard: Continuous bilateral closure >= critical_closure_sec OR latched PERCLOS > 35%
+        # 2) Prolonged Distraction Hazard: Head/gaze diverted >= distraction_threshold_sec
         # 3) Composite Fatigue Hazard: Tier == CRITICAL
-        if telemetry.closure_duration >= 2.0 or telemetry.perclos_pct > 35.0:
+        if telemetry.closure_duration >= critical_closure_sec:
             telemetry.alert_level = 3
             telemetry.alert_reason = "MICROSLEEP"
+            self._audio_hold_until = max(self._audio_hold_until, now + 2.0)
             self.audio.set_level(3)
-        elif telemetry.distraction_duration >= self.distraction_threshold_sec:
+        elif self._perclos_alarm_latched:
+            telemetry.alert_level = 3
+            telemetry.alert_reason = "MICROSLEEP"
+            if perclos_audio_trigger:
+                self._audio_hold_until = max(self._audio_hold_until, now + 4.0)
+            self.audio.set_level(3 if now < self._audio_hold_until else 0)
+        elif telemetry.distraction_duration >= distraction_threshold_sec:
             telemetry.alert_level = 3
             telemetry.alert_reason = "EYE_DISTRACTION" if telemetry.is_eye_distracted else "DISTRACTION"
+            self._audio_hold_until = max(self._audio_hold_until, now + 2.0)
             self.audio.set_level(3)
         elif telemetry.fatigue_tier == "CRITICAL":
             telemetry.alert_level = 3
             telemetry.alert_reason = "FATIGUE"
+            self._audio_hold_until = max(self._audio_hold_until, now + 2.0)
             self.audio.set_level(3)
-        elif telemetry.fatigue_tier == "MODERATE" or telemetry.closure_duration >= self.warning_closure_sec or telemetry.distraction_duration >= 1.20:
+        elif telemetry.fatigue_tier == "MODERATE" or telemetry.closure_duration >= warning_closure_sec or telemetry.distraction_duration >= 1.20:
             telemetry.alert_level = 2
             telemetry.alert_reason = "COFFEE_ADVISORY" if (telemetry.is_yawning or self.yawn_count >= 2) else "WARNING"
-            self.audio.set_level(0) # Visual caution only
-        elif telemetry.perclos_pct > 15.0 or pitch > 18.0 or telemetry.distraction_state == "MIRROR CHECK":
+            self.audio.set_level(3 if now < self._audio_hold_until else 0)
+        elif (self.perclos_tracker.ready and telemetry.perclos_pct > 15.0) or pitch > 18.0 or telemetry.distraction_state == "MIRROR CHECK":
             telemetry.alert_level = 1
             telemetry.alert_reason = "ADVISORY"
-            self.audio.set_level(0)
+            self.audio.set_level(3 if now < self._audio_hold_until else 0)
         else:
             telemetry.alert_level = 0
             telemetry.alert_reason = "NOMINAL"
-            self.audio.set_level(0)
+            self.audio.set_level(3 if now < self._audio_hold_until else 0)
 
-    def _handle_no_face_detected(self, telemetry: TelemetrySnapshot):
-        telemetry.alert_level = 1
-        telemetry.alert_reason = "NO_FACE"
-        telemetry.is_closed = False
-        telemetry.closure_duration = 0.0
+    def _handle_no_face_detected(self, telemetry: TelemetrySnapshot, now: float):
+        # Expire stale CNN probabilities immediately on face loss (fixes M2)
+        self.neural_engine.reset()
+
+        if self.face_lost_since is None:
+            self.face_lost_since = now
+            self._drowsy_before_face_loss = (
+                (self.closure_start_time is not None)
+                or (self.perclos_tracker.ready and self.last_perclos_pct > 20.0)
+                or self._perclos_alarm_latched
+            )
+
+        lost_dur = now - self.face_lost_since
         telemetry.distraction_duration = 0.0
         telemetry.distraction_state = "UNKNOWN"
         telemetry.eye_gaze_h = 0.0
         telemetry.eye_gaze_v = 0.0
         telemetry.eye_gaze_sector = "UNKNOWN"
         telemetry.is_eye_distracted = False
+        telemetry.perclos_pct = round(self.perclos_tracker.value, 1)
+
+        # Grace window: preserve active closure timer & siren across brief tracking dropouts (fixes M3)
+        if lost_dur < self.FACE_LOSS_GRACE_SEC:
+            if self.closure_start_time is not None:
+                closure_dur = now - self.closure_start_time
+                telemetry.closure_duration = round(closure_dur, 2)
+                telemetry.is_closed = True
+                if closure_dur >= self.critical_closure_sec:
+                    telemetry.alert_level = 3
+                    telemetry.alert_reason = "MICROSLEEP"
+                    self.audio.set_level(3)
+                    return
+            telemetry.alert_level = 1
+            telemetry.alert_reason = "TRACKING_DROPOUT"
+            self.audio.set_level(3 if now < self._audio_hold_until else 0)
+            return
+
+        # Past grace window: escalate if driver was drowsy before face slump/loss
+        telemetry.is_closed = False
+        telemetry.closure_duration = 0.0
         self.closure_start_time = None
+        self.last_closed_ts = None
         self.head_away_start_time = None
         self.consecutive_open_frames = 0
-        self.audio.set_level(0)
+
+        if lost_dur >= self.FACE_LOSS_ALARM_SEC and self._drowsy_before_face_loss:
+            telemetry.alert_level = 3
+            telemetry.alert_reason = "FACE_LOST_WHILE_DROWSY"
+            self.audio.set_level(3)
+        else:
+            telemetry.alert_level = 2
+            telemetry.alert_reason = "NO_FACE"
+            self.audio.set_level(3 if now < self._audio_hold_until else 0)

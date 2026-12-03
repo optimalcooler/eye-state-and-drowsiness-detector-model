@@ -3,8 +3,8 @@
 # 🛡️ SENTINEL AI // DRIVER VIGILANCE GUARDIAN
 ### *Next-Generation Autonomous Driver Monitoring System (DMS) & Neuro-Distraction Shield*
 
-[![Python Version](https://img.shields.io/badge/Python-3.10%2B-blue.svg?logo=python&logoColor=white)](https://www.python.org/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.x%20ResNet--18-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![Python Version](https://img.shields.io/badge/Python-3.11-blue.svg?logo=python&logoColor=white)](https://www.python.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.x%20ConvNeXt--Tiny%20%7C%20ResNet--18-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![MediaPipe](https://img.shields.io/badge/MediaPipe-468--Point%20FaceMesh-00C7B7.svg?logo=google&logoColor=white)](https://developers.google.com/mediapipe)
 [![PySide6](https://img.shields.io/badge/UI-PySide6%20Qt%20Cyber--HUD-41CD52.svg?logo=qt&logoColor=white)](https://wiki.qt.io/Qt_for_Python)
 [![OpenCV](https://img.shields.io/badge/OpenCV-Real--Time%20CV-5C3EE8.svg?logo=opencv&logoColor=white)](https://opencv.org/)
@@ -21,7 +21,7 @@
 
 ## ⚡ Executive Summary
 
-**Sentinel AI** is an advanced automotive Driver Monitoring System (DMS) built to meet and exceed modern active safety standards (Euro NCAP / NHTSA). By fusing **high-frequency geometric landmark analysis (MediaPipe 468-point FaceMesh)** with an **asynchronously decoupled deep convolutional neural network (fine-tuned ResNet-18)**, Sentinel AI achieves micro-sleep detection accuracy while eliminating camera lag and false alarms.
+**Sentinel AI** is an automotive-inspired Driver Monitoring System (DMS) aligned with modern active safety guidelines (Euro NCAP / NHTSA). By fusing **high-frequency geometric landmark analysis (MediaPipe 468-point FaceMesh)** with an **asynchronously decoupled deep convolutional neural network (ConvNeXt-Tiny primary backbone with automatic model-aware ResNet-18 fallback)**, Sentinel AI combines real-time responsiveness with bilateral closure confirmation and temporal debouncing.
 
 The system features an avionic **Liquid-Chrome Cyber-HUD** built on PySide6 with custom vector painting and cognitive ergonomics to convey immediate, actionable alerts without startling or overloading the driver.
 
@@ -35,20 +35,20 @@ Sentinel AI resolves this with a **decoupled dual-tier pipeline**:
 
 ```mermaid
 graph TD
-    A[Webcam 30 FPS Ingestion] --> B[SIMD Mirror Flip & Bilateral Scale]
+    A[Webcam 30 FPS Ingestion] --> B[Mirror Flip & Aspect-Preserving Scale]
     B --> C[MediaPipe 468-pt FaceMesh]
     
     subgraph Stage 1: Ultra-Fast Geometric Pipeline
-        C --> D[Bilateral EAR Calculation]
-        C --> E[3D Head Pose PnP Solver]
-        D --> F[3-Frame Temporal Debounce]
+        C --> D[Bilateral EAR + Auto-Calibration]
+        C --> E[2D Geometric Head Pose Estimator]
+        D --> F[3-Frame Grace + Time-Weighted PERCLOS]
         E --> G[Gaze Vector & Mirror Check Zone]
     end
     
     subgraph Stage 2: Asynchronous ConvNeXt-Tiny Deep Vision Verifier
-        C -.->|Decoupled Worker Queue| H[OpenCV SIMD Crop & Normalization]
-        H --> I[PyTorch ConvNeXt-Tiny Inference]
-        I -.->|Async Update| J[Confidence & Micro-Feature Score]
+        C -.->|Decoupled Worker Queue| H[Grayscale CLAHE Crop & Normalization]
+        H --> I[PyTorch ConvNeXt-Tiny / ResNet-18 Inference]
+        I -.->|TTL-Stamped Async Update| J[Weighted Fusion + Hysteresis]
     end
     
     F --> K{Bilateral Closure >= 2.00s or PERCLOS > 35%?}
@@ -61,30 +61,31 @@ graph TD
 ```
 
 ### 1. Stage 1: High-Rate Geometric & Optical Iris Gaze Tracker (30+ FPS)
-- **Eye Aspect Ratio (EAR)**: Computes the 3D Euclidean distance ratio across 6 canonical orbital landmarks per eye:
+- **Eye Aspect Ratio (EAR) with Auto-Calibration**: Computes the 2D Euclidean distance ratio across 6 canonical orbital landmarks per eye, auto-calibrating each user's open-eye baseline during the first 12 seconds of forward tracking (`threshold = clip(0.65 * open_ear_p70, 0.15, 0.28)`):
   $$\text{EAR} = \frac{\|p_2 - p_6\| + \|p_3 - p_5\|}{2 \|p_1 - p_4\|}$$
-- **Real-Time Optical Iris Gaze Vector Tracking**: Extracts exact 3D iris coordinates relative to inner/outer canthi and eyelid boundaries. Normalized to $[-1.0, +1.0]$ on horizontal and vertical axes, detecting down-glances (phone / texting) even when head orientation stays forward.
-- **3-Frame Temporal Debounce**: Filters momentary landmark micro-jitters without resetting active micro-sleep accumulators.
-- **Micro-Sleep Trigger**: A continuous bilateral eye closure lasting **$\ge 2.00$ seconds** or rolling PERCLOS $> 35\%$ triggers Level-3 emergency alerts.
+- **Real-Time Optical Iris Gaze Vector Tracking**: Tracks iris coordinates relative to inner/outer canthi and eyelid boundaries (normalized to $[-1.0, +1.0]$ with time-constant EMA smoothing). Automatically suppresses gaze updates while eyelids are closed so eyelid closure never triggers a false eye-distraction alarm.
+- **3-Frame Grace & Face-Loss Escalation**: Bridges brief 1–3 frame landmark dropouts without biasing PERCLOS upward, and preserves/escalates active drowsiness alarms (`FACE_LOST_WHILE_DROWSY`) if tracking is lost during a head slump.
+- **Micro-Sleep Trigger**: A continuous bilateral eye closure lasting **$\ge 2.00$ seconds** or time-weighted 60s PERCLOS $> 35\%$ (after a 30s warm-up window, with `< 28%` hysteresis and 30s cooldown) triggers Level-3 emergency alerts.
 
 ### 2. Stage 2: Deep Vision Backbone (ConvNeXt-Tiny & ResNet-18 Fallback)
-- **ConvNeXt-Tiny Vision Backbone**: Powered by modern $7\times 7$ depthwise convolutions and inverted bottleneck blocks, achieving **98.29% subject-disjoint test accuracy** and **99.17% recall** across completely unseen test subjects.
-- **Hardware Acceleration**: Natively compiled for **NVIDIA Blackwell Architecture (`sm_120`)** on the **GeForce RTX 5060 Laptop GPU** using PyTorch CUDA 12.8 with automated mixed-precision (`torch.amp.autocast('cuda', dtype=torch.float16)`) delivering $\approx 2.5\text{ms}$ inference latency.
-- **Dynamic Energy Gating**: Automatically bypasses deep neural forward passes when eyes are widely open ($\text{EAR} \ge 0.30$) to preserve battery and thermals.
-- **ResNet-18 Fallback**: Includes automated fallback to baseline ResNet-18 if running on legacy or CPU environments.
+- **ConvNeXt-Tiny Vision Backbone**: Powered by modern $7\times 7$ depthwise convolutions and inverted bottleneck blocks, achieving **98.29% subject-disjoint test accuracy**, **99.17% Close-Eyes recall**, and **0.9988 ROC-AUC** across completely unseen test subjects on MRL Eye IR crops.
+- **MRL-Aligned Runtime Preprocessing**: Runtime webcam eye crops are tightened (`pad_scale=0.22`) and passed through grayscale + CLAHE normalization (`preprocess_eye_crop`) to reduce the domain gap between laptop RGB webcams and the grayscale IR MRL training data.
+- **Hardware Acceleration & TTL Freshness**: Runs asynchronously with FP16 mixed precision on NVIDIA GPUs (**3.15 ms/sample** batched FP16 on RTX 5060; **25.05 ms/frame** batch=1 on CPU). Predictions expire after 250 ms (`prob_ttl_sec`) and reset on face loss so stale probabilities never linger.
+- **Model-Aware ResNet-18 Fallback**: Because `drowsiness_model_convnext.pth` (>100 MB) is excluded via `.gitignore`, fresh clones automatically load the included `drowsiness_model.pth` ResNet-18 checkpoint with automatic class-index mapping (`closed_idx=0` for ConvNeXt, `closed_idx=1` for ResNet-18). If neither file is present, the engine refuses to run random weights and runs safely in EAR-only mode.
 
 ---
 
 ## 🚘 Intelligent Mirror-Check vs. Distraction Engine
 
-A common flaw in driver monitoring systems is sounding false alarms when the driver glances at the rearview or side mirrors. Sentinel AI solves this using **temporal gaze classification**:
+A common flaw in driver monitoring systems is sounding false alarms when the driver glances at the rearview or side mirrors. Sentinel AI separates horizontal mirror checks from downward phone glances using **temporal gaze & 2D geometric head-pose heuristics**:
 
-| Driver Action | Head Yaw / Pitch Angle | Duration Window | System Response |
+| Driver Action | Geometric Heuristic / Gaze Condition | Duration Window | System Response |
 | :--- | :--- | :--- | :--- |
-| **Normal Forward Driving** | $\pm 12^\circ$ centered | Continuous | `🟢 ROAD AHEAD` — Maximum Vigilance |
-| **Mirror Inspection** | Left/Right $\pm 18^\circ$ to $38^\circ$ | **$0.40\text{s} - 1.80\text{s}$** | `🟡 MIRROR CHECK` — Safe glance feedback, **0 alarms** |
-| **Off-Road Distraction** | Phone, passenger, lap, away | **$\ge 1.80\text{s}$** | `🔴 DISTRACTION ALARM` — Warning tone & visual pulse |
-| **Micro-Sleep Episode** | Bilateral eyelids closed ($EAR < 0.24$ or ConvNeXt Closed) | **$\ge 2.00\text{s}$** | `🚨 DANGER: FATIGUE CRITICAL` — Continuous acoustic warble |
+| **Normal Forward Driving** | Centered head & forward iris gaze | Continuous | `🟢 ROAD AHEAD` — Maximum Vigilance |
+| **Mirror Inspection** | Horizontal glance ($\|\text{yaw}\| > 28^\circ$ or $\|\text{gaze}_h\| > 0.38$) | **$0.40\text{s} - 1.80\text{s}$** | `🟡 MIRROR CHECK` — Safe glance feedback, **0 alarms** |
+| **Downward Glance (Phone)** | Downward pitch ($> 22^\circ$) or downward iris ($\text{gaze}_v > 0.45$) | **$0.40\text{s} - 1.80\text{s}$** | `🟠 LOOKING DOWN (PHONE)` — Visual caution |
+| **Off-Road Distraction** | Any sustained look-away (head or eyes) | **$\ge 1.80\text{s}$** | `🔴 DISTRACTION ALARM` — Warning tone & visual pulse |
+| **Micro-Sleep Episode** | Bilateral weighted EAR+CNN closure | **$\ge 2.00\text{s}$** (or PERCLOS $> 35\%$) | `🚨 DANGER: FATIGUE CRITICAL` — Continuous acoustic warble |
 
 > [!NOTE]
 > **Euro NCAP / NHTSA Guidelines**: Safe off-road glances for driving mirrors range between 0.5s to 1.5s. Sentinel AI sets the distraction threshold at **1.80 seconds**, ensuring safe driving glances never trigger nuisance warnings.
@@ -97,7 +98,7 @@ Designed following cognitive psychology principles to minimize stress and maximi
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
-│  SENTINEL // DRIVER MONITOR   [ ◉ ROAD AHEAD ]    CAM: 640x480 @ 30 FPS    LATENCY: 12.4ms   │
+│  SENTINEL // DRIVER MONITOR   [ ◉ ROAD AHEAD ]    CAM: 30 FPS    FACEMESH + ASYNC CNN        │
 ├──────────────────────────────────────────────────────┬─────────────────────────────────────────┤
 │                                                      │  VIGILANCE CORE                         │
 │                  LIVE CAMERA FEED                    │      ╭──────────────╮                   │
@@ -106,11 +107,11 @@ Designed following cognitive psychology principles to minimize stress and maximi
 │     L-RETICLE                 R-RETICLE              ├─────────────────────────────────────────┤
 │                                                      │  EMERGENCY COUNTDOWN                    │
 │                                                      │      ╭──────────────╮                   │
-│             + LASER SCANNER +                        │     │    1.50 s     │  [ STANDBY ]      │
+│             + LASER SCANNER +                        │     │    2.00 s     │  [ STANDBY ]      │
 │                                                      │      ╰──────────────╯                   │
 │                                                      ├─────────────────────────────────────────┤
-│          [ 3D ATTITUDE GYROSCOPE ]                   │  VITAL RHYTHM OSCILLOGRAPH              │
-│                                                      │   /\    /\      /\    /\   [ 72 BPM ]   │
+│          [ 2D HEAD ATTITUDE INDICATOR ]              │  FATIGUE SCORE WAVEFORM                 │
+│                                                      │   /\    /\      /\    /\   [ NOMINAL ]  │
 │  [◀ L-MIRROR] ────── [ ◉ ROAD AHEAD ] ────── [ R-MIRROR ▶]    │  /  \  /  \    /  \  /  \               │
 ├──────────────────────────────────────────────────────┴─────────────────────────────────────────┤
 │  SESSION: 01:24:18  │  TOTAL BLINKS: 412  │  MICROSLEEPS: 0  │  STATUS: NOMINAL              │
@@ -142,11 +143,11 @@ To prevent data contamination where a neural network memorizes individual driver
 | **Test Set** | 6 unseen subjects (`s0005`, `s0009`, `s0017`, `s0018`, `s0025`, `s0026`) | 3,304 | 6,625 | 9,929 |
 | **Total** | **37 Unique Subjects** | **42,952** | **41,946** | **84,898** |
 
-### Original Dataset Resources:
-- **Forked Dataset**: [Download Forked Dataset](http://mrl.cs.vsb.cz/data/eyedataset/mrlEyes_2018_01.zip)
-- **Original Dataset**: [Download Original MRL Eye Dataset](http://mrl.cs.vsb.cz/data/eyedataset/mrlEyes_2018_01.zip)
+### Original Dataset Resources & Preparation:
+- **Original MRL Eye Dataset**: [Download MRL Eye Dataset](http://mrl.cs.vsb.cz/data/eyedataset/mrlEyes_2018_01.zip)
 - **Pupil Annotations**: [Download Pupil Annotations](http://mrl.cs.vsb.cz/data/eyedataset/pupil.txt)
 - **Author Reference**: [Radovan Fusek, MRL Laboratory](http://mrl.cs.vsb.cz//people/fusek/)
+- **Folder Prep for `split_mrl.py`**: The MRL zip extracts to `mrlEyes_2018_01/sXXXX/*.png`. Sort images by the 5th underscore-delimited field (`filename.split('_')[4]` — `0` = closed, `1` = open) into `data/mrl/Close-Eyes/` and `data/mrl/Open-Eyes/`, then run `python split_mrl.py` to generate the zero-overlap `data/mrl_clean/{train,val,test}` splits.
 
 ---
 
@@ -167,9 +168,13 @@ Evaluated on 9,929 test images from subjects **completely isolated** from the tr
 | Metric | Score | Industrial Context / Analysis |
 | :--- | :--- | :--- |
 | **Overall Test Accuracy** | **`98.29%`** | Evaluated on 9,929 images across 6 never-before-seen subjects. |
-| **Precision (Close-Eyes)** | **`98.28%`** | $\frac{6,570}{6,570 + 115}$ — Only 3.48% false positive rate on open eyes (suppresses nuisance alarms). |
-| **Recall (Close-Eyes)** | **`99.17%`** | $\frac{6,570}{6,570 + 55}$ — Catches 99.17% of true closed eyes, essential for active collision avoidance. |
+| **Precision (Close-Eyes)** | **`98.28%`** | $\frac{6,570}{6,570 + 115}$ — 3.48% false positive rate on open eyes (96.52% specificity). |
+| **Recall (Close-Eyes)** | **`99.17%`** | $\frac{6,570}{6,570 + 55}$ — Catches 99.17% of true closed eyes (F1 = **`0.9872`**, ROC-AUC = **`0.9988`**). |
+| **GPU Batched Latency (FP16)** | **`3.15 ms`** | Measured on NVIDIA RTX 5060 Laptop GPU (`evaluate_metrics.py`, `batch_size=128`). |
 | **CPU Latency (Batch Size = 1)** | **`25.05 ms`** | **`39.9 FPS`** throughput on standard laptop CPU across 500 timed passes (real-time capable without GPU). |
+
+> [!NOTE]
+> These offline accuracy metrics measure performance on tight, grayscale infrared MRL crops. Live RGB webcam accuracy depends on lighting, framing, and glasses; use the RGB Sanity Mode (`r`) in `test_rgb_webcam.py` to verify accuracy on your specific camera.
 
 #### Per-Subject Recall Breakdown on Unseen Subjects:
 | Subject ID | Total Close Images | Correctly Detected | Recall (`Close-Eyes`) |
@@ -202,9 +207,10 @@ Verdict:               PERFECT (Zero false alarms during normal awake work)
 ```
 
 #### Operational Insights:
-- **Zero False Alarms ($0\text{ events}$)**: Despite processing **6,313 real-time video frames**, the bilateral confirmation (`is_left_drowsy and is_right_drowsy`) completely eliminated nuisance alerts from single-eye glances, head tilts, and lighting shifts.
-- **Natural Blink Isolation**: Natural human eye blinks registered an average duration of $0.10\text{s} - 0.21\text{s}$. The longest observed closure was **$0.21\text{s}$**, comfortably beneath the **$2.00\text{s}$** micro-sleep alarm threshold.
-- **Controlled Rolling PERCLOS**: Rolling 60-second PERCLOS peaked at **$16.7\%$** during natural blink bursts, remaining well below the **$35.0\%$** sustained drowsiness threshold.
+- **Zero False Alarms ($0\text{ events}$ — Specificity Check)**: Across **6,313 live RGB frames** (~10.5 FPS prior to the downscale/FP16 optimization), bilateral confirmation (`is_left_drowsy and is_right_drowsy`) produced zero false alerts during normal work.
+- **Natural Blink Isolation**: Longest observed natural closure was **$0.21\text{s}$**, well beneath the **$2.00\text{s}$** micro-sleep alarm threshold.
+- **Controlled Rolling PERCLOS**: Rolling 60-second PERCLOS peaked at **$16.7\%$**, well below the **$35.0\%$** sustained drowsiness threshold.
+- **Recommended Companion Sensitivity Test**: Because an awake-only session measures specificity (false alarms) rather than sensitivity (missed microsleeps), pair it with deliberate 2.0s–3.0s eye-closure trials to confirm timely alarm triggering on your camera.
 
 ---
 
@@ -231,56 +237,25 @@ $$\text{Fatigue Index} = w_1 \cdot \text{PERCLOS} + w_2 \cdot \text{Yawn Frequen
 #### Multi-Tier Alert Escalation:
 - **🟢 Alert Tier (Score 0–39)**: Normal driving state. Gaze focused on road, natural blink rate (12–20/min). Ambient chrome HUD signals nominal status.
 - **🟡 Moderate Fatigue Tier (Score 40–69)**: Early drowsiness detected via frequent yawning ($\text{MAR} > 0.58$ sustained $> 1.8\text{s}$) or rising PERCLOS ($> 15\%$). Triggers an amber `☕ REST ADVISORY` coffee cup alert and subtle audio chime, prompting the driver to plan a stop *before* micro-sleep occurs.
-- **🔴 Critical Emergency Tier (Score 70–100)**: Active micro-sleep ($\text{EAR} < 0.24$ for $\ge 1.50\text{s}$) or prolonged off-road distraction ($\ge 1.80\text{s}$). Activates the high-priority dual-tone acoustic warble siren (2600 Hz ⇄ 3200 Hz) and crimson flashing hazard strobe.
+- **🔴 Critical Emergency Tier (Score 70–100)**: Active micro-sleep (bilateral closure $\ge 2.00\text{s}$ or PERCLOS $> 35\%$), prolonged off-road distraction ($\ge 1.80\text{s}$), or sustained face loss following drowsiness (`FACE_LOST_WHILE_DROWSY`). Activates the high-priority dual-tone acoustic warble siren (2600 Hz ⇄ 3200 Hz) and crimson flashing hazard strobe.
 
 ---
 
 ### 2. Real-Time Geometric Landmark Modeling
 - **EAR (Eye Aspect Ratio)**:
   $$\text{EAR} = \frac{\|p_2 - p_6\| + \|p_3 - p_5\|}{2 \cdot \|p_1 - p_4\|}$$
-  Distinguishes natural eye blinks (100–300 ms) from micro-sleeps ($\text{EAR} < 0.24$ for $> 1.50\text{s}$).
+  Distinguishes natural eye blinks (100–300 ms) from micro-sleeps (bilateral closure $\ge 2.00\text{s}$).
 - **MAR (Mouth Aspect Ratio)**:
   $$\text{MAR} = \frac{\|p_{13} - p_{14}\| + \|p_{82} - p_{87}\| + \|p_{312} - p_{317}\|}{2 \cdot \|p_{61} - p_{291}\|}$$
   Tracks inner lip vertical aperture against mouth width to log yawn frequency and duration ($\text{MAR} > 0.58$ for $> 1.8\text{s}$).
 - **PERCLOS (% of Eye Closure)**:
-  The gold-standard physiological metric measuring the percentage of time eyes are closed over a rolling 30-to-60 second window. A PERCLOS score $> 15\text{--}20\%$ indicates severe driver drowsiness.
+  Time-weighted percentage of closed-eye time over a rolling 60-second monotonic window (with 30s minimum warm-up coverage). Triggers sustained drowsiness alert above $35\%$ with hysteresis (`< 28%` clear) and 30s re-arm cooldown.
 - **Head Droop & Nodding**:
-  Solves 3D head pitch via PnP. Forward drooping ($\text{pitch} > 22^\circ$ or dip below $-18^\circ$ with a slow rebound) identifies physical micro-sleep head drops.
+  Estimates head pitch/yaw/roll from 2D facial landmark geometry (nose-to-eye-center ratio relative to chin). Forward drooping ($\text{pitch} > 22^\circ$ for $\ge 1.2\text{s}$, counted once per droop episode) identifies physical micro-sleep head drops.
 
 ---
 
-### 3. Immediate-Mode HUD Pipeline vs. Traditional GUI Toolkits
-
-In addition to the PySide6 desktop interface, Sentinel supports an **Immediate-Mode HUD Rendering Pipeline** rendered directly into each raw video frame (OpenCV BGR NumPy array) for ultra-low latency headless environments:
-
-```
-Camera Frame (NumPy BGR Array)
-  │
-  ├── 1. In-place Graphic Primitives
-  │     ├── alpha_rect()              → Fast translucent glassmorphism via cv2.addWeighted
-  │     ├── gradient_bar()            → Vectorized RGB color interpolation via np.linspace & np.stack
-  │     ├── rounded_rect_border()    → Anti-aliased line segments + cv2.ellipse corner arcs
-  │     └── apply_scanline_vignette() → In-place bit-shift scanline overlay (frame[::3] >> 8)
-  │
-  ├── 2. Dual-Engine Typography System
-  │     ├── Fast Path (Latin/English): cv2.putText with Hershey fonts & 1px drop shadows
-  │     └── RTL/Unicode Path (Arabic & Multilingual):
-  │           • TrueType font rendering with LRU Bitmap Cache (MAX_ENTRIES = 512)
-  │           • Integer alpha-blending compositing directly onto OpenCV ROI
-  │
-  ├── 3. Dynamic Spatial HUD Modules
-  │     ├── Face Card: Adaptive floating box pinned to face bounding box with auto-repositioning
-  │     ├── 3D Indicators: Trigonometric Gaze Ray projection & 3-axis Head Pose rotation triad
-  │     └── Avionic Gaze Tape: Real-time mirror glance vs forward road horizontal compass
-  │
-  └── 4. Interactive Overlays & Events
-        ├── Keyboard toggles frosted glass system configuration modal
-        └── cv2.setMouseCallback tracks mouse coordinates against interactive HUD hitboxes
-```
-
----
-
-### 4. Deep Learning Sequence Models & Pretrained Benchmarks
+### 3. Future Roadmap: Deep Learning Sequence Models & Pretrained Benchmarks
 
 | Model Architecture | Task | Strengths |
 | :--- | :--- | :--- |
@@ -293,9 +268,10 @@ Camera Frame (NumPy BGR Array)
 ## 🚀 Quick Start
 
 ### 1. Prerequisites
-- Python 3.10, 3.11, or 3.12
+- **Python 3.11** (tested with `mediapipe==0.10.9`, which provides the `mp.solutions.face_mesh` API)
 - Standard RGB or Infrared USB Webcam
 - Windows 10/11, macOS, or Linux
+- Install **only** `opencv-python` (avoid installing `opencv-contrib-python` alongside it to prevent `cv2` package conflicts)
 
 ### 2. Clone the Repository
 ```bash
@@ -349,19 +325,22 @@ python train_enhanced.py --epochs 3
 
 ```text
 drowsiness-detector-model/
-├── drowsiness_model.pth          # Pre-trained deep ResNet-18 baseline weights (~42.7 MB)
-├── drowsiness_model_convnext.pth # High-accuracy ConvNeXt-Tiny weights (Subject-disjoint 98.29% accuracy)
+├── drowsiness_model.pth          # Included ResNet-18 fallback weights (~42.7 MB, classes: awake/sleepy)
+├── drowsiness_model_convnext.pth # Local ConvNeXt-Tiny weights (gitignored >100 MB; train via train_enhanced.py)
 ├── test_rgb_webcam.py            # Live webcam tester: temporal debouncing, RGB sanity mode & 10-min benchmark
 ├── train_enhanced.py             # ConvNeXt-Tiny pipeline (AMP FP16, confusion matrix & latency profiling)
 ├── split_mrl.py                  # Subject-independent dataset partitioning utility (zero overlap)
 ├── split_manifest.json           # Train / Validation / Test subject assignment record
-├── evaluate_metrics.py           # Metrics generator (ROC curve, PR curve, confusion matrix)
-├── sentinel_engine.py            # Core engine: MediaPipe FaceMesh + bilateral ConvNeXt-Tiny + audio daemon
+├── evaluate_metrics.py           # Subject-disjoint metrics & plot generator (confusion_matrix.png, roc_curve.png)
+├── sentinel_engine.py            # Core engine: FaceMesh + bilateral ConvNeXt/ResNet + PERCLOS + audio daemon
 ├── sentinel_ui.py                # Futuristic Liquid-Chrome PySide6 avionic HUD interface
 ├── yolo.py                       # Main application launcher
+├── train.py                      # Legacy ResNet-18 training script
+├── split_data.py                 # Legacy random split utility (superseded by split_mrl.py)
+├── get_info.py                   # Dataset inspection & metadata utility
 ├── requirements.txt              # Pinned production dependencies
-├── labels.txt                    # Class label definitions
-├── README.md                     # Comprehensive system documentation
+├── labels.txt                    # Legacy ResNet-18 class labels (awake/sleepy)
+├── README.md                     # System documentation
 └── .gitignore                    # Excludes virtual environments, datasets, cache, and >100MB weights
 ```
 

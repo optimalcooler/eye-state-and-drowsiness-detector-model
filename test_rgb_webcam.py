@@ -22,14 +22,15 @@ Features:
 import sys
 import os
 import time
-import collections
+import math
 import threading
 import cv2
 import numpy as np
 import torch
 import torch.nn as nn
-from torchvision import models, transforms
-from PIL import Image
+from torchvision import models
+
+from sentinel_engine import PerclosTracker, preprocess_eye_crop, downscale_preserving_aspect
 
 try:
     import mediapipe as mp
@@ -107,7 +108,7 @@ LEFT_EYE_INDICES = [362, 385, 387, 263, 373, 380]   # Subject's Left (Screen Rig
 RIGHT_EYE_INDICES = [33, 160, 158, 133, 153, 144]   # Subject's Right (Screen Left)
 
 
-def extract_eye_crop(frame: np.ndarray, landmarks, indices: list, pad_scale: float = 0.45):
+def extract_eye_crop(frame: np.ndarray, landmarks, indices: list, pad_scale: float = 0.22):
     """
     Extracts a square bounding box around the specified eye landmarks with padding.
     Returns: (crop_image, (x1, y1, x2, y2))
@@ -143,11 +144,10 @@ def extract_eye_crop(frame: np.ndarray, landmarks, indices: list, pad_scale: flo
 # ============================================================================
 
 def init_webcam(camera_index: int = 0):
-    """Attempts to open the webcam, falling back to DirectShow (CAP_DSHOW) on Windows."""
-    cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened() and os.name == "nt":
-        print("[Sentinel] Default backend failed, falling back to cv2.CAP_DSHOW...", flush=True)
-        cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+    """Opens the webcam using DirectShow on Windows first, requesting MJPG for full 30 FPS."""
+    cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(camera_index)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(camera_index)
 
     if not cap.isOpened():
         raise RuntimeError(
@@ -155,8 +155,13 @@ def init_webcam(camera_index: int = 0):
             "Please check if another application (e.g. Zoom, Teams, browser) is using the camera."
         )
 
+    try:
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    except Exception:
+        pass
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_FPS, 30)
     try:
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     except Exception:
@@ -183,14 +188,8 @@ def main():
 
     checkpoint_file = "drowsiness_model_convnext.pth"
     model, device = build_convnext_model(checkpoint_file, device)
-
-    # Preprocessing pipeline matching ConvNeXt training
-    preprocess = transforms.Compose([
-        transforms.ToPILImage(),
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-    ])
+    is_cuda = (device.type == "cuda")
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
 
     # MediaPipe Face Mesh
     mp_face_mesh = mp.solutions.face_mesh
@@ -217,10 +216,9 @@ def main():
     CLASS_OPEN = 1
 
     # ------------------------------------------------------------------------
-    # State Tracking: Rolling 60s Debounce Buffer & Alarms
+    # State Tracking: Rolling 60s Time-Weighted PERCLOS & Alarms (Monotonic)
     # ------------------------------------------------------------------------
-    # Rolling buffer of (timestamp, is_closed) over the last 60 seconds
-    history_60s = collections.deque()
+    perclos_tracker = PerclosTracker(window_sec=60.0, min_coverage_sec=30.0)
     closure_start_time = None
     continuous_closed_sec = 0.0
     perclos_pct = 0.0
@@ -255,33 +253,34 @@ def main():
     # Video Loop Counters
     frame_count = 0
     fps = 0.0
-    prev_time = time.time()
+    prev_time = time.monotonic()
     last_overall_state = ""
 
     try:
         while True:
             ret, frame = cap.read()
+            curr_time = time.monotonic()
             if not ret or frame is None:
                 print("[Sentinel] Waiting for camera stream...", flush=True)
                 time.sleep(0.02)
                 continue
 
             frame_count += 1
-            curr_time = time.time()
 
             # Mirror horizontally for natural webcam user experience
             frame = cv2.flip(frame, 1)
             h, w = frame.shape[:2]
 
-            # Calculate FPS
-            dt = curr_time - prev_time
+            # Time-constant FPS EMA
+            dt = max(curr_time - prev_time, 1e-4)
             prev_time = curr_time
-            if dt > 0:
-                fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else (1.0 / dt)
+            alpha_fps = 1.0 - math.exp(-dt / 0.35)
+            fps = (1.0 - alpha_fps) * fps + alpha_fps * (1.0 / dt) if fps > 0 else (1.0 / dt)
 
-            # Convert to RGB for MediaPipe
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = face_mesh.process(rgb_frame)
+            # Downscale preserving aspect ratio for fast MediaPipe FaceMesh
+            small_frame = downscale_preserving_aspect(frame, max_side=640)
+            rgb_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+            results = face_mesh.process(rgb_small)
 
             detected_eyes = False
             left_state = "UNKNOWN"
@@ -307,15 +306,23 @@ def main():
                     crop_l_bgr = crop_l.copy()
                     crop_r_bgr = crop_r.copy()
 
-                    # Convert crops to RGB PIL tensors
-                    tensor_l = preprocess(cv2.cvtColor(crop_l, cv2.COLOR_BGR2RGB))
-                    tensor_r = preprocess(cv2.cvtColor(crop_r, cv2.COLOR_BGR2RGB))
+                    # Fast OpenCV/NumPy MRL-aligned preprocessing (Gray + CLAHE + 224x224) + FP16 GPU
+                    proc_l = preprocess_eye_crop(crop_l, size=224, clahe=clahe)
+                    proc_r = preprocess_eye_crop(crop_r, size=224, clahe=clahe)
+                    b_np = np.stack([proc_l, proc_r])
 
-                    # Batch of 2 eye crops
-                    batch = torch.stack([tensor_l, tensor_r]).to(device)
+                    batch = torch.from_numpy(b_np).permute(0, 3, 1, 2).float().div_(255.0)
+                    batch[:, 0].sub_(0.485).div_(0.229)
+                    batch[:, 1].sub_(0.456).div_(0.224)
+                    batch[:, 2].sub_(0.406).div_(0.225)
+                    batch = batch.to(device, non_blocking=is_cuda)
 
                     with torch.inference_mode():
-                        outputs = model(batch)
+                        if is_cuda:
+                            with torch.amp.autocast('cuda', dtype=torch.float16):
+                                outputs = model(batch)
+                        else:
+                            outputs = model(batch)
                         probs = torch.softmax(outputs, dim=1).cpu().numpy()
 
                     # Left Eye: [P(Close), P(Open)]
@@ -370,15 +377,8 @@ def main():
             # Feature 1: Temporal Debouncing & Rolling 60s Buffer (No Blink Alarms)
             # ----------------------------------------------------------------
             if detected_eyes:
-                # 1. Update rolling 60-second timestamped buffer
-                history_60s.append((curr_time, is_closed_frame))
-                cutoff_time = curr_time - 60.0
-                while history_60s and history_60s[0][0] < cutoff_time:
-                    history_60s.popleft()
-
-                total_buffered = len(history_60s)
-                closed_buffered = sum(1 for _, closed in history_60s if closed)
-                perclos_pct = (closed_buffered / total_buffered * 100.0) if total_buffered > 0 else 0.0
+                # 1. Update rolling 60-second time-weighted PERCLOS tracker
+                perclos_pct = perclos_tracker.update(curr_time, is_closed_frame)
 
                 # 2. Continuous eye closure tracking
                 if is_closed_frame:
@@ -391,14 +391,14 @@ def main():
 
                 # 3. Alarm trigger conditions:
                 #    - Eyes continuously closed for >= 2.0 seconds, OR
-                #    - PERCLOS > 35% over the 60s window (with min 30 samples)
+                #    - PERCLOS > 35% over the 60s window (after 30s warm-up coverage)
                 alarm_condition = False
                 current_reason = ""
 
                 if continuous_closed_sec >= CONTINUOUS_CLOSURE_THRESHOLD_SEC:
                     alarm_condition = True
                     current_reason = f"Continuous Closure >= {CONTINUOUS_CLOSURE_THRESHOLD_SEC:.1f}s ({continuous_closed_sec:.1f}s)"
-                elif perclos_pct > PERCLOS_THRESHOLD_PCT and total_buffered >= 30:
+                elif perclos_tracker.ready and perclos_pct > PERCLOS_THRESHOLD_PCT:
                     alarm_condition = True
                     current_reason = f"PERCLOS > {PERCLOS_THRESHOLD_PCT:.0f}% ({perclos_pct:.1f}%)"
 

@@ -733,7 +733,7 @@ class SentinelMainWindow(QMainWindow):
             QFrame {{ border: none; }}
         """)
 
-        self.telemetry_history: List[dict] = []
+        self.telemetry_history = deque(maxlen=18000)  # Bounded ~1 hr @ 5 Hz (fixes unbounded RAM growth)
         self._last_log_time: float = 0.0
 
         self.worker = SentinelPipelineWorker()
@@ -1447,12 +1447,14 @@ class SentinelMainWindow(QMainWindow):
             self.lbl_r_state.setText(r_txt)
             self.lbl_r_state.setStyleSheet(f"font-weight: bold; color: {r_col}; font-size: 11px;")
 
-            # 4. Update 1.5s Emergency Timer Ring
+            # 4. Update 2.0s Emergency Timer Ring
             self.emergency_timer_widget.set_duration(tel.closure_duration, tel.is_closed)
 
             # 5. Top Bar Shield Indicator
             if tel.alert_level == 3:
-                if tel.alert_reason == "EYE_DISTRACTION":
+                if tel.alert_reason == "FACE_LOST_WHILE_DROWSY":
+                    self.shield_status_lbl.setText("● HAZARD: FACE LOST WHILE DROWSY (HEAD SLUMP)")
+                elif tel.alert_reason == "EYE_DISTRACTION":
                     self.shield_status_lbl.setText("● WARNING: EYES OFF ROAD (>1.8s)")
                 elif tel.alert_reason == "DISTRACTION":
                     self.shield_status_lbl.setText("● WARNING: HEAD TURNED AWAY (>1.8s)")
@@ -1461,7 +1463,10 @@ class SentinelMainWindow(QMainWindow):
                 else:
                     self.shield_status_lbl.setText("● HAZARD: CRITICAL MICRO-SLEEP")
                 self.shield_status_lbl.setStyleSheet("background: #FF1E56; color: white; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold;")
-            elif tel.distraction_state == "LOOKING DOWN (PHONE)":
+            elif tel.alert_reason in ("NO_FACE", "TRACKING_DROPOUT"):
+                self.shield_status_lbl.setText("● CAUTION: FACE TRACKING LOST — CHECK CAMERA")
+                self.shield_status_lbl.setStyleSheet("background: rgba(245, 158, 11, 0.25); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;")
+            elif tel.distraction_state == "LOOKING DOWN (PHONE)" or tel.eye_gaze_sector == "LOOKING DOWN (PHONE)":
                 self.shield_status_lbl.setText("● CAUTION: EYES GLANCING DOWN (PHONE?)")
                 self.shield_status_lbl.setStyleSheet("background: rgba(245, 158, 11, 0.25); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;")
             elif tel.alert_reason == "COFFEE_ADVISORY" or tel.is_yawning:
@@ -1505,17 +1510,21 @@ class SentinelMainWindow(QMainWindow):
             self.trip_card_focus.setText(tel.distraction_state)
 
             if tel.alert_level == 3:
-                if tel.alert_reason == "EYE_DISTRACTION":
+                if tel.alert_reason == "FACE_LOST_WHILE_DROWSY":
+                    v_txt = "🚨 EMERGENCY HAZARD: Driver face lost during drowsiness (possible head slump)! Wake up immediately."
+                elif tel.alert_reason == "EYE_DISTRACTION":
                     v_txt = "⚠ CRITICAL WARNING: Eyeballs diverted away from road! Refocus forward vision immediately."
                 elif tel.alert_reason == "DISTRACTION":
                     v_txt = "⚠ CRITICAL WARNING: Head turned away from forward roadway for > 1.8 seconds!"
                 else:
                     v_txt = "🚨 EMERGENCY HAZARD: Micro-sleep detected! Pull over safely to rest immediately."
+            elif tel.alert_reason in ("NO_FACE", "TRACKING_DROPOUT"):
+                v_txt = "⚠ TRACKING DEGRADED: Face not visible in camera frame. Keep head centered in view."
             elif tel.fatigue_tier == "MODERATE" or tel.is_yawning:
                 v_txt = f"☕ REST ADVISORY: Sluggish eyelid kinetics or yawning ({tel.yawn_count} yawns) detected. Plan a rest stop soon."
             elif tel.distraction_state == "MIRROR CHECK":
                 v_txt = "👁 SAFE DRIVING: Normal mirror check glance detected. Safe scanning window active."
-            elif tel.distraction_state == "LOOKING DOWN (PHONE)":
+            elif tel.distraction_state == "LOOKING DOWN (PHONE)" or tel.eye_gaze_sector == "LOOKING DOWN (PHONE)":
                 v_txt = "📱 ATTENTION: Downward eye glance detected (phone / lap). Maintain eyes on road."
             else:
                 v_txt = "🛡 OPTIMAL VIGILANCE: Reaction speed and driver alertness in peak condition. Gaze centered on road."

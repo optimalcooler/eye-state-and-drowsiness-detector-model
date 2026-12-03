@@ -5,8 +5,10 @@
 PySide6>=6.6.0
 
 # Real-Time Computer Vision & Landmark Extraction
+# Note: Install ONLY opencv-python (do NOT install opencv-contrib-python alongside it)
 opencv-python>=4.8.0
-mediapipe>=0.10.9
+# Pinned to 0.10.9 because the pipeline uses the legacy mp.solutions.face_mesh API (tested on Python 3.11)
+mediapipe==0.10.9
 
 # Deep Learning (ConvNeXt-Tiny Vision Transformer Backbone & ResNet-18 Fallback)
 # For NVIDIA RTX 50-series Blackwell GPUs, install with:
