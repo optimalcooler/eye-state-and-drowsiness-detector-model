@@ -272,7 +272,7 @@ class AsyncNeuralWorker:
     Dynamically loads ConvNeXt-Tiny if trained, with model-aware class index fallback
     to ResNet-18. Refuses to run random untrained weights and expires stale probabilities.
     """
-    def __init__(self, weights_path: str = "drowsiness_model.pth", prob_ttl_sec: float = 0.25):
+    def __init__(self, weights_path: str = "drowsiness_model.pth", prob_ttl_sec: float = 0.18):
         import os
         self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         self.model = None
@@ -326,6 +326,8 @@ class AsyncNeuralWorker:
         self._queue = queue.Queue(maxsize=1)
         self._lock = threading.Lock()
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+        self._norm_mean = torch.tensor([0.485, 0.456, 0.406], device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
+        self._norm_std = torch.tensor([0.229, 0.224, 0.225], device=self.device, dtype=torch.float32).view(1, 3, 1, 1)
         self._latest_result: Tuple[float, float, float] = (0.0, 0.0, 0.0)  # (p_l, p_r, t_mono)
         self._error_count = 0
         self._running = self.weights_loaded
@@ -385,11 +387,10 @@ class AsyncNeuralWorker:
                 cr_proc = preprocess_eye_crop(cr_res, size=224, clahe=self._clahe)
                 b_np = np.stack([cl_proc, cr_proc])
 
-                b_tensor = torch.from_numpy(b_np).permute(0, 3, 1, 2).float().div_(255.0)
-                b_tensor[:, 0].sub_(0.485).div_(0.229)
-                b_tensor[:, 1].sub_(0.456).div_(0.224)
-                b_tensor[:, 2].sub_(0.406).div_(0.225)
-                b_tensor = b_tensor.to(self.device, non_blocking=is_cuda)
+                b_tensor = torch.from_numpy(b_np).permute(0, 3, 1, 2).to(
+                    self.device, dtype=torch.float32, non_blocking=is_cuda
+                )
+                b_tensor.div_(255.0).sub_(self._norm_mean).div_(self._norm_std)
 
                 with torch.inference_mode():
                     if is_cuda:
@@ -422,24 +423,48 @@ class SentinelPipelineWorker(QThread):
     frame_ready = Signal(QImage, TelemetrySnapshot)
     error_signal = Signal(str)
 
-    SCREEN_LEFT_EYE_INDICES  = [362, 385, 387, 263, 373, 380] # p1, p2, p3, p4, p5, p6
-    SCREEN_RIGHT_EYE_INDICES = [33, 160, 158, 133, 153, 144]   # p1, p2, p3, p4, p5, p6
-    SCREEN_LEFT_IRIS_INDEX  = 473
-    SCREEN_RIGHT_IRIS_INDEX = 468
+    # Canonical MediaPipe FaceMesh eye landmarks by IMAGE side:
+    # Image Left (x < 0.5)  = User's physical LEFT eye when frame is mirrored (cv2.flip(frame, 1))
+    # Image Right (x > 0.5) = User's physical RIGHT eye when frame is mirrored (cv2.flip(frame, 1))
+    IMAGE_LEFT_EYE_INDICES  = [33, 160, 158, 133, 153, 144]   # p1, p2, p3, p4, p5, p6
+    IMAGE_RIGHT_EYE_INDICES = [362, 385, 387, 263, 373, 380]  # p1, p2, p3, p4, p5, p6
+    IMAGE_LEFT_IRIS_INDEX   = 468
+    IMAGE_RIGHT_IRIS_INDEX  = 473
 
-    def __init__(self, camera_index: int = 0, weights_path: str = "drowsiness_model.pth"):
+    # Backward-compatible aliases (match mirrored webcam screen coordinates)
+    SCREEN_LEFT_EYE_INDICES  = IMAGE_LEFT_EYE_INDICES
+    SCREEN_RIGHT_EYE_INDICES = IMAGE_RIGHT_EYE_INDICES
+    SCREEN_LEFT_IRIS_INDEX   = IMAGE_LEFT_IRIS_INDEX
+    SCREEN_RIGHT_IRIS_INDEX  = IMAGE_RIGHT_IRIS_INDEX
+
+    def __init__(self, camera_index: int = 0, weights_path: str = "drowsiness_model.pth", mirror_frame: bool = True):
         super().__init__()
         self.camera_index = camera_index
         self.weights_path = weights_path
+        self.mirror_frame = mirror_frame
         self._running = False
         self.gui_busy = False
         self.mutex = threading.Lock()
 
+        # Bind anatomical left/right eye indices explicitly based on horizontal flip state
+        if self.mirror_frame:
+            self.left_eye_indices = self.IMAGE_LEFT_EYE_INDICES
+            self.right_eye_indices = self.IMAGE_RIGHT_EYE_INDICES
+            self.left_iris_index = self.IMAGE_LEFT_IRIS_INDEX
+            self.right_iris_index = self.IMAGE_RIGHT_IRIS_INDEX
+        else:
+            self.left_eye_indices = self.IMAGE_RIGHT_EYE_INDICES
+            self.right_eye_indices = self.IMAGE_LEFT_EYE_INDICES
+            self.left_iris_index = self.IMAGE_RIGHT_IRIS_INDEX
+            self.right_iris_index = self.IMAGE_LEFT_IRIS_INDEX
+
         # Calibration & Thresholds
         self.ear_threshold = 0.24         # Robust closure threshold for webcams
-        self.resnet_threshold = 0.60      # ResNet sleepy confidence threshold
-        self.warning_closure_sec = 0.70   # Visual advisory threshold
-        self.critical_closure_sec = 2.00   # Exact 2.0s alarm requirement
+        self.resnet_threshold = 0.60      # CNN sleepy confidence threshold
+        self.max_normal_blink_sec = 0.45  # Natural blink upper bound (50ms - 450ms)
+        self.warning_closure_sec = 0.55   # Sluggish closure visual advisory threshold
+        self.critical_closure_sec = 2.00  # Micro-sleep emergency alarm threshold
+        self.closure_grace_sec = 0.08     # Time-based jitter bridge (only for closures >= 0.35s)
         self.perclos_window_sec = 60.0
 
         # Head Pose Distraction vs Mirror Glance Thresholds
@@ -447,12 +472,14 @@ class SentinelPipelineWorker(QThread):
         self.distraction_threshold_sec = 1.80
         self.head_away_start_time: Optional[float] = None
         self.distraction_event_count: int = 0
+        self._phone_glance_hold_until: float = 0.0
 
-        # Temporal Tracking with Debounce Grace Frames (Monotonic Clock)
+        # Temporal Tracking with Time-Based Grace (Monotonic Clock)
         self.closure_start_time: Optional[float] = None
         self.last_closed_ts: Optional[float] = None
         self.consecutive_open_frames = 0
         self.total_blinks: int = 0
+        self.last_blink_duration_ms: float = 0.0
         self.blink_timestamps = collections.deque(maxlen=100)
         self.microsleep_count: int = 0
         self.perclos_tracker = PerclosTracker(window_sec=self.perclos_window_sec, min_coverage_sec=30.0)
@@ -583,7 +610,8 @@ class SentinelPipelineWorker(QThread):
                 continue
             consecutive_read_failures = 0
 
-            frame = cv2.flip(frame, 1)
+            if self.mirror_frame:
+                frame = cv2.flip(frame, 1)
             h, w, c = frame.shape
 
             # Fast MediaPipe tracking on aspect-ratio-preserving proxy downscale
@@ -639,39 +667,40 @@ class SentinelPipelineWorker(QThread):
 
     @staticmethod
     def _calculate_ear(landmarks, indices, w: int, h: int) -> float:
-        pts = np.array([[landmarks[idx].x * w, landmarks[idx].y * h] for idx in indices])
-        d_v1 = np.linalg.norm(pts[1] - pts[5])
-        d_v2 = np.linalg.norm(pts[2] - pts[4])
-        d_h = np.linalg.norm(pts[0] - pts[3]) + 1e-6
-        return float((d_v1 + d_v2) / (2.0 * d_h))
+        p0 = landmarks[indices[0]]
+        p1 = landmarks[indices[1]]
+        p2 = landmarks[indices[2]]
+        p3 = landmarks[indices[3]]
+        p4 = landmarks[indices[4]]
+        p5 = landmarks[indices[5]]
+        d_v1 = math.hypot((p1.x - p5.x) * w, (p1.y - p5.y) * h)
+        d_v2 = math.hypot((p2.x - p4.x) * w, (p2.y - p4.y) * h)
+        d_h = math.hypot((p0.x - p3.x) * w, (p0.y - p3.y) * h) + 1e-6
+        return (d_v1 + d_v2) / (2.0 * d_h)
 
     @staticmethod
     def _calculate_mar(landmarks, w: int, h: int) -> float:
         """
         Calculates Mouth Aspect Ratio (MAR) for real-time oral yawn detection.
-        Uses 3 vertical inner-lip pairs and horizontal mouth corner distance.
+        Uses 3 vertical inner-lip pairs and horizontal mouth corner distance (zero NumPy allocs).
         """
-        p13 = np.array([landmarks[13].x * w, landmarks[13].y * h])
-        p14 = np.array([landmarks[14].x * w, landmarks[14].y * h])
-        p82 = np.array([landmarks[82].x * w, landmarks[82].y * h])
-        p87 = np.array([landmarks[87].x * w, landmarks[87].y * h])
-        p312 = np.array([landmarks[312].x * w, landmarks[312].y * h])
-        p317 = np.array([landmarks[317].x * w, landmarks[317].y * h])
-        p61 = np.array([landmarks[61].x * w, landmarks[61].y * h])
-        p291 = np.array([landmarks[291].x * w, landmarks[291].y * h])
+        p13, p14 = landmarks[13], landmarks[14]
+        p82, p87 = landmarks[82], landmarks[87]
+        p312, p317 = landmarks[312], landmarks[317]
+        p61, p291 = landmarks[61], landmarks[291]
 
-        d_v1 = np.linalg.norm(p13 - p14)
-        d_v2 = np.linalg.norm(p82 - p87)
-        d_v3 = np.linalg.norm(p312 - p317)
-        d_h = np.linalg.norm(p61 - p291) + 1e-6
-        return float((d_v1 + d_v2 + d_v3) / (2.0 * d_h))
+        d_v1 = math.hypot((p13.x - p14.x) * w, (p13.y - p14.y) * h)
+        d_v2 = math.hypot((p82.x - p87.x) * w, (p82.y - p87.y) * h)
+        d_v3 = math.hypot((p312.x - p317.x) * w, (p312.y - p317.y) * h)
+        d_h = math.hypot((p61.x - p291.x) * w, (p61.y - p291.y) * h) + 1e-6
+        return (d_v1 + d_v2 + d_v3) / (2.0 * d_h)
 
     def _extract_eye_crop(self, frame, landmarks, indices, w: int, h: int, pad_scale: float = 0.22):
         xs = [int(landmarks[idx].x * w) for idx in indices]
         ys = [int(landmarks[idx].y * h) for idx in indices]
         min_x, max_x = min(xs), max(xs)
         min_y, max_y = min(ys), max(ys)
-        
+
         box_w = max_x - min_x
         box_h = max_y - min_y
         side = max(box_w, box_h)
@@ -687,23 +716,36 @@ class SentinelPipelineWorker(QThread):
         crop = frame[y1:y2, x1:x2]
         return crop, (x1, y1, x2, y2)
 
-    def _estimate_head_pose(self, landmarks, w: int, h: int) -> Tuple[float, float, float]:
-        nose = np.array([landmarks[1].x * w, landmarks[1].y * h])
-        chin = np.array([landmarks[152].x * w, landmarks[152].y * h])
-        l_eye = np.array([landmarks[33].x * w, landmarks[33].y * h])
-        r_eye = np.array([landmarks[263].x * w, landmarks[263].y * h])
+    @staticmethod
+    def _estimate_head_pose(landmarks, w: int, h: int, mirrored: bool = True) -> Tuple[float, float, float]:
+        """
+        2D geometric head pose estimator (pitch, yaw, roll in approximate degrees).
+        Explicitly accounts for horizontal frame mirroring (`cv2.flip(frame, 1)`):
+        - Positive Yaw: Driver looking toward their physical RIGHT mirror.
+        - Negative Yaw: Driver looking toward their physical LEFT mirror.
+        - Positive Pitch: Driver tilting chin DOWN (phone / lap / head droop).
+        """
+        nose_x, nose_y = landmarks[1].x * w, landmarks[1].y * h
+        chin_x, chin_y = landmarks[152].x * w, landmarks[152].y * h
+        # Landmark 33 is always on Image Left (x < 0.5); Landmark 263 is on Image Right (x > 0.5)
+        img_l_x, img_l_y = landmarks[33].x * w, landmarks[33].y * h
+        img_r_x, img_r_y = landmarks[263].x * w, landmarks[263].y * h
 
-        d_left = np.linalg.norm(nose - l_eye)
-        d_right = np.linalg.norm(nose - r_eye)
-        yaw = float(np.clip((d_left - d_right) / (d_left + d_right + 1e-5) * 90.0, -90, 90))
+        d_img_l = math.hypot(nose_x - img_l_x, nose_y - img_l_y)
+        d_img_r = math.hypot(nose_x - img_r_x, nose_y - img_r_y)
+        # On a mirrored frame, turning physically RIGHT moves nose toward Image Right (d_img_l > d_img_r)
+        yaw_sign = 1.0 if mirrored else -1.0
+        yaw_raw = yaw_sign * ((d_img_l - d_img_r) / (d_img_l + d_img_r + 1e-5)) * 90.0
+        yaw = max(-90.0, min(90.0, yaw_raw))
 
-        eye_center = (l_eye + r_eye) / 2.0
-        face_height = np.linalg.norm(chin - eye_center) + 1e-5
-        nose_relative = (nose[1] - eye_center[1]) / face_height
-        pitch = float(np.clip((nose_relative - 0.35) * 120.0, -90, 90))
+        eye_cx = 0.5 * (img_l_x + img_r_x)
+        eye_cy = 0.5 * (img_l_y + img_r_y)
+        face_height = math.hypot(chin_x - eye_cx, chin_y - eye_cy) + 1e-5
+        nose_relative = (nose_y - eye_cy) / face_height
+        pitch = max(-90.0, min(90.0, (nose_relative - 0.35) * 120.0))
 
-        delta = r_eye - l_eye
-        roll = float(math.degrees(math.atan2(delta[1], delta[0])))
+        roll_sign = 1.0 if mirrored else -1.0
+        roll = roll_sign * math.degrees(math.atan2(img_r_y - img_l_y, img_r_x - img_l_x))
 
         return (
             0.0 if math.isnan(pitch) else pitch,
@@ -712,39 +754,43 @@ class SentinelPipelineWorker(QThread):
         )
 
     @staticmethod
-    def _calculate_eye_gaze_offsets(landmarks, w: int, h: int) -> Tuple[float, float, float, float]:
+    def _calculate_eye_gaze_offsets(landmarks, w: int, h: int, mirrored: bool = True) -> Tuple[float, float, float, float]:
         """
         Calculates horizontal and vertical iris position relative to eye corners and eyelids.
-        Returns: (l_gaze_h, l_gaze_v, r_gaze_h, r_gaze_v) normalized [-1.0, 1.0].
-        Positive H: Looking Right (Screen Right). Negative H: Looking Left (Screen Left).
-        Positive V: Looking Down (Phone / Dashboard). Negative V: Looking Up.
+        Accounts for `mirrored` (cv2.flip(frame, 1)):
+        Returns: (left_eye_gh, left_eye_gv, right_eye_gh, right_eye_gv) in [-1.0, 1.0].
+        - Positive H: Looking toward driver's physical RIGHT mirror.
+        - Negative H: Looking toward driver's physical LEFT mirror.
+        - Positive V: Looking DOWN (Phone / Dashboard). Negative V: Looking UP.
         """
-        def _get_offsets(outer_idx, inner_idx, top_idx, bot_idx, iris_idx):
-            p_out = np.array([landmarks[outer_idx].x * w, landmarks[outer_idx].y * h])
-            p_inn = np.array([landmarks[inner_idx].x * w, landmarks[inner_idx].y * h])
-            p_top = np.array([landmarks[top_idx].x * w, landmarks[top_idx].y * h])
-            p_bot = np.array([landmarks[bot_idx].x * w, landmarks[bot_idx].y * h])
-            p_iris = np.array([landmarks[iris_idx].x * w, landmarks[iris_idx].y * h])
+        def _get_offsets(outer_idx: int, inner_idx: int, top_idx: int, bot_idx: int, iris_idx: int):
+            p_out_x, p_out_y = landmarks[outer_idx].x * w, landmarks[outer_idx].y * h
+            p_inn_x, p_inn_y = landmarks[inner_idx].x * w, landmarks[inner_idx].y * h
+            p_top_x, p_top_y = landmarks[top_idx].x * w, landmarks[top_idx].y * h
+            p_bot_x, p_bot_y = landmarks[bot_idx].x * w, landmarks[bot_idx].y * h
+            p_ir_x, p_ir_y = landmarks[iris_idx].x * w, landmarks[iris_idx].y * h
 
-            eye_w = np.linalg.norm(p_inn - p_out) + 1e-6
-            center_x = (p_out[0] + p_inn[0]) / 2.0
-            raw_h = (p_iris[0] - center_x) / (eye_w * 0.45)
-            norm_h = float(np.clip(raw_h, -1.0, 1.0))
+            eye_w = math.hypot(p_inn_x - p_out_x, p_inn_y - p_out_y) + 1e-6
+            center_x = 0.5 * (p_out_x + p_inn_x)
+            norm_h = max(-1.0, min(1.0, (p_ir_x - center_x) / (eye_w * 0.45)))
 
-            eye_h = np.linalg.norm(p_bot - p_top) + 1e-6
-            center_y = (p_top[1] + p_bot[1]) / 2.0
-            raw_v = (p_iris[1] - center_y) / (eye_h * 0.45)
-            norm_v = float(np.clip(raw_v, -1.0, 1.0))
+            eye_h = math.hypot(p_bot_x - p_top_x, p_bot_y - p_top_y) + 1e-6
+            center_y = 0.5 * (p_top_y + p_bot_y)
+            norm_v = max(-1.0, min(1.0, (p_ir_y - center_y) / (eye_h * 0.45)))
 
             return norm_h, norm_v
 
-        # Screen Left Eye (Subject Right Eye: Outer 33, Inner 133, Top 159, Bot 145, Iris 468)
-        r_gh, r_gv = _get_offsets(33, 133, 159, 145, 468)
+        # Image Left eye (x < 0.5): landmarks 33, 133, 159, 145, iris 468
+        img_l_gh, img_l_gv = _get_offsets(33, 133, 159, 145, 468)
+        # Image Right eye (x > 0.5): landmarks 263, 362, 386, 374, iris 473
+        img_r_gh, img_r_gv = _get_offsets(263, 362, 386, 374, 473)
 
-        # Screen Right Eye (Subject Left Eye: Outer 263, Inner 362, Top 386, Bot 374, Iris 473)
-        l_gh, l_gv = _get_offsets(263, 362, 386, 374, 473)
-
-        return l_gh, l_gv, r_gh, r_gv
+        if mirrored:
+            # On horizontally flipped frame: Image Left == User's Left Eye, Image Right == User's Right Eye
+            return img_l_gh, img_l_gv, img_r_gh, img_r_gv
+        else:
+            # On unflipped camera frame: Image Right == User's Left Eye, Image Left == User's Right Eye, H inverted
+            return -img_r_gh, img_r_gv, -img_l_gh, img_l_gv
 
     @staticmethod
     def _fuse_eye_drowsy(
@@ -757,25 +803,34 @@ class SentinelPipelineWorker(QThread):
         prev_drowsy: bool,
     ) -> bool:
         """
-        Weighted geometric-EAR + CNN fusion with per-eye hysteresis and downward-glance guard.
-        Avoids additive false positives of pure OR fusion and prevents reading/phone glances
-        from triggering false microsleep closures.
+        Weighted geometric-EAR + CNN fusion with fast-reopen override, per-eye hysteresis,
+        and strong downward-glance / phone-viewing guard.
+        - Fast-reopen override eliminates phantom +150-250ms blink tails caused by async CNN lag.
+        - Phone-glance guard prevents half-lidded downward glances from registering as microsleeps.
         """
         ear_span = max(open_baseline - (ear_thresh * 0.65), 0.05)
-        ear_close_score = float(np.clip((open_baseline - ear) / ear_span, 0.0, 1.0))
+        ear_close_score = max(0.0, min(1.0, (open_baseline - ear) / ear_span))
+
+        # Fast-reopen geometric override: when eyelid clearly snaps open, don't let a stale
+        # closed CNN probability from 100ms ago keep hysteresis latched closed!
+        if ear >= (ear_thresh * 1.12) and ear_close_score < 0.22:
+            return False
 
         if has_fresh_cnn:
             if is_looking_down:
-                # Looking down naturally lowers upper eyelid / EAR; require CNN confirmation
-                score = 0.25 * ear_close_score + 0.75 * prob_sleep
-                if prob_sleep < 0.45:
-                    score = min(score, 0.45)
-            else:
-                score = 0.50 * ear_close_score + 0.50 * prob_sleep
+                # Looking down at phone naturally lowers EAR; require strong CNN closed confirmation
+                if prob_sleep < 0.72:
+                    return False
+                score = 0.20 * ear_close_score + 0.80 * prob_sleep
+                return (score >= 0.55) if prev_drowsy else (score >= 0.68)
+            score = 0.50 * ear_close_score + 0.50 * prob_sleep
         else:
+            if is_looking_down:
+                # Without fresh CNN during a downward glance, only flag extreme physical eyelid closure
+                return ear < (ear_thresh * 0.65)
             score = ear_close_score
 
-        return (score >= 0.40) if prev_drowsy else (score >= 0.60)
+        return (score >= 0.42) if prev_drowsy else (score >= 0.60)
 
     def _analyze_facial_telemetry(
         self,
@@ -794,12 +849,12 @@ class SentinelPipelineWorker(QThread):
             critical_closure_sec = self.critical_closure_sec
             distraction_threshold_sec = self.distraction_threshold_sec
 
-        # 1. Geometric EAR & Head Pose (computed early for auto-calibration and downward-glance guard)
-        ear_l = self._calculate_ear(landmarks, self.SCREEN_LEFT_EYE_INDICES, w, h)
-        ear_r = self._calculate_ear(landmarks, self.SCREEN_RIGHT_EYE_INDICES, w, h)
-        avg_ear = (ear_l + ear_r) / 2.0
+        # 1. Geometric EAR & Head Pose (anatomically aligned for mirror_frame flip state)
+        ear_l = self._calculate_ear(landmarks, self.left_eye_indices, w, h)
+        ear_r = self._calculate_ear(landmarks, self.right_eye_indices, w, h)
+        avg_ear = 0.5 * (ear_l + ear_r)
 
-        pitch, yaw, roll = self._estimate_head_pose(landmarks, w, h)
+        pitch, yaw, roll = self._estimate_head_pose(landmarks, w, h, mirrored=self.mirror_frame)
         telemetry.head_pitch = round(pitch, 1)
         telemetry.head_yaw = round(yaw, 1)
         telemetry.head_roll = round(roll, 1)
@@ -808,7 +863,7 @@ class SentinelPipelineWorker(QThread):
         if self._ear_calib_samples is not None and not self._user_ear_override:
             if self._ear_calib_start_mono is None:
                 self._ear_calib_start_mono = now
-            if avg_ear > 0.14 and abs(yaw) < 18.0 and pitch < 15.0:
+            if avg_ear > 0.14 and abs(yaw) < 18.0 and pitch < 13.0:
                 self._ear_calib_samples.append(avg_ear)
             if (now - self._ear_calib_start_mono) >= self._ear_calib_duration_sec:
                 if len(self._ear_calib_samples) >= 40:
@@ -826,28 +881,31 @@ class SentinelPipelineWorker(QThread):
                     )
                 self._ear_calib_samples = None
 
-        # 2. Pupil/Iris locations
+        # 2. Pupil/Iris locations (mirror-aware)
         num_landmarks = len(landmarks)
-        if num_landmarks > self.SCREEN_LEFT_IRIS_INDEX:
-            l_iris = (int(landmarks[self.SCREEN_LEFT_IRIS_INDEX].x * w), int(landmarks[self.SCREEN_LEFT_IRIS_INDEX].y * h))
+        if num_landmarks > self.left_iris_index:
+            l_iris = (int(landmarks[self.left_iris_index].x * w), int(landmarks[self.left_iris_index].y * h))
         else:
-            p1, p4 = self.SCREEN_LEFT_EYE_INDICES[0], self.SCREEN_LEFT_EYE_INDICES[3]
+            p1, p4 = self.left_eye_indices[0], self.left_eye_indices[3]
             l_iris = (int((landmarks[p1].x + landmarks[p4].x) * 0.5 * w), int((landmarks[p1].y + landmarks[p4].y) * 0.5 * h))
 
-        if num_landmarks > self.SCREEN_RIGHT_IRIS_INDEX:
-            r_iris = (int(landmarks[self.SCREEN_RIGHT_IRIS_INDEX].x * w), int(landmarks[self.SCREEN_RIGHT_IRIS_INDEX].y * h))
+        if num_landmarks > self.right_iris_index:
+            r_iris = (int(landmarks[self.right_iris_index].x * w), int(landmarks[self.right_iris_index].y * h))
         else:
-            p1, p4 = self.SCREEN_RIGHT_EYE_INDICES[0], self.SCREEN_RIGHT_EYE_INDICES[3]
+            p1, p4 = self.right_eye_indices[0], self.right_eye_indices[3]
             r_iris = (int((landmarks[p1].x + landmarks[p4].x) * 0.5 * w), int((landmarks[p1].y + landmarks[p4].y) * 0.5 * h))
 
-        # 3. Optical Iris Gaze Tracking (Suppressed when eyes are closed to prevent false gaze saturation)
-        l_gh, l_gv, r_gh, r_gv = self._calculate_eye_gaze_offsets(landmarks, w, h)
-        raw_gaze_h = (l_gh + r_gh) / 2.0
-        raw_gaze_v = (l_gv + r_gv) / 2.0
+        # 3. Optical Iris Gaze Tracking & Phone-Downward Detection
+        l_gh, l_gv, r_gh, r_gv = self._calculate_eye_gaze_offsets(landmarks, w, h, mirrored=self.mirror_frame)
+        raw_gaze_h = 0.5 * (l_gh + r_gh)
+        raw_gaze_v = 0.5 * (l_gv + r_gv)
 
-        eyes_open_for_gaze = min(ear_l, ear_r) > (0.80 * ear_threshold)
+        # Keep gaze active on half-lidded downward phone glances (floor = max(0.11, 0.55 * thresh))
+        # while suppressing gaze when eyes are genuinely shut
+        gaze_ear_floor = max(0.11, 0.55 * ear_threshold)
+        eyes_open_for_gaze = min(ear_l, ear_r) > gaze_ear_floor
 
-        if self._pending_gaze_calib and eyes_open_for_gaze:
+        if self._pending_gaze_calib and min(ear_l, ear_r) > (0.85 * ear_threshold):
             with self.mutex:
                 self.calib_gaze_h = raw_gaze_h
                 self.calib_gaze_v = raw_gaze_v
@@ -857,33 +915,39 @@ class SentinelPipelineWorker(QThread):
         if eyes_open_for_gaze:
             gaze_h = raw_gaze_h - self.calib_gaze_h
             gaze_v = raw_gaze_v - self.calib_gaze_v
-            # Time-constant EMA (FPS-invariant, tau = 120ms)
-            alpha_gaze = 1.0 - math.exp(-min(dt, 0.25) / 0.12)
+            # Time-constant EMA (FPS-invariant, tau = 100ms)
+            alpha_gaze = 1.0 - math.exp(-min(dt, 0.25) / 0.10)
             self._gaze_smoother_h = (1.0 - alpha_gaze) * self._gaze_smoother_h + alpha_gaze * gaze_h
             self._gaze_smoother_v = (1.0 - alpha_gaze) * self._gaze_smoother_v + alpha_gaze * gaze_v
 
-        smooth_gh = float(np.clip(self._gaze_smoother_h, -1.0, 1.0))
-        smooth_gv = float(np.clip(self._gaze_smoother_v, -1.0, 1.0))
+        smooth_gh = max(-1.0, min(1.0, self._gaze_smoother_h))
+        smooth_gv = max(-1.0, min(1.0, self._gaze_smoother_v))
 
         telemetry.eye_gaze_h = round(smooth_gh, 2)
         telemetry.eye_gaze_v = round(smooth_gv, 2)
 
-        if not eyes_open_for_gaze:
-            telemetry.eye_gaze_sector = "EYES CLOSED"
-        elif smooth_gv > 0.45:
-            telemetry.eye_gaze_sector = "LOOKING DOWN (PHONE)"
-        elif smooth_gh < -0.32:
-            telemetry.eye_gaze_sector = "L-MIRROR"
-        elif smooth_gh > 0.32:
-            telemetry.eye_gaze_sector = "R-MIRROR"
-        else:
-            telemetry.eye_gaze_sector = "FORWARD ROAD"
+        # Phone / downward-lap glance detection (handles head-down + eyes-down AND eyes-only down)
+        is_phone_glance = (
+            (pitch > 13.0 and smooth_gv > 0.28)
+            or (pitch > 19.0)
+            or (eyes_open_for_gaze and smooth_gv > 0.38)
+        )
+        if is_phone_glance:
+            self._phone_glance_hold_until = now + 0.60
+        is_downward_glance = is_phone_glance or (now < self._phone_glance_hold_until and pitch > 11.0)
 
-        # 4. Eye crops for Asynchronous Deep Learning with Freshness TTL & Weighted Fusion
-        crop_l, box_l = self._extract_eye_crop(frame, landmarks, self.SCREEN_LEFT_EYE_INDICES, w, h)
-        crop_r, box_r = self._extract_eye_crop(frame, landmarks, self.SCREEN_RIGHT_EYE_INDICES, w, h)
+        # 4. Eye crops for Asynchronous Deep Learning with Fast-Reopen & Phone Confirmation
+        crop_l, box_l = self._extract_eye_crop(frame, landmarks, self.left_eye_indices, w, h)
+        crop_r, box_r = self._extract_eye_crop(frame, landmarks, self.right_eye_indices, w, h)
 
-        if (ear_l < 0.30 or ear_r < 0.30) or (getattr(self, '_loop_counter', 0) % 4 == 0):
+        need_cnn_verify = (
+            ear_l < 0.30 or ear_r < 0.30
+            or self._left_eye_drowsy_state or self._right_eye_drowsy_state
+            or self.closure_start_time is not None
+            or is_downward_glance
+            or (getattr(self, '_loop_counter', 0) % 4 == 0)
+        )
+        if need_cnn_verify:
             self.neural_engine.submit_crops(crop_l, crop_r)
         self._loop_counter = getattr(self, '_loop_counter', 0) + 1
 
@@ -898,7 +962,6 @@ class SentinelPipelineWorker(QThread):
         aperture_l = int(np.clip((ear_l / max(open_ear_baseline, 0.20)) * 100, 0, 100))
         aperture_r = int(np.clip((ear_r / max(open_ear_baseline, 0.20)) * 100, 0, 100))
 
-        is_downward_glance = (pitch > 15.0) or (eyes_open_for_gaze and smooth_gv > 0.38)
         is_left_drowsy = self._fuse_eye_drowsy(
             ear_l, prob_l_sleep, has_fresh_cnn, open_ear_baseline, ear_threshold,
             is_downward_glance, self._left_eye_drowsy_state,
@@ -909,6 +972,20 @@ class SentinelPipelineWorker(QThread):
         )
         self._left_eye_drowsy_state = is_left_drowsy
         self._right_eye_drowsy_state = is_right_drowsy
+
+        # Bilateral confirmation (AND logic) computed early so sector/distraction labels stay consistent
+        frame_eyes_closed = is_left_drowsy and is_right_drowsy
+
+        if frame_eyes_closed:
+            telemetry.eye_gaze_sector = "EYES CLOSED"
+        elif is_phone_glance or (eyes_open_for_gaze and smooth_gv > 0.38):
+            telemetry.eye_gaze_sector = "LOOKING DOWN (PHONE)"
+        elif smooth_gh < -0.32:
+            telemetry.eye_gaze_sector = "L-MIRROR"
+        elif smooth_gh > 0.32:
+            telemetry.eye_gaze_sector = "R-MIRROR"
+        else:
+            telemetry.eye_gaze_sector = "FORWARD ROAD"
 
         telemetry.left_eye = EyeMetric(
             state="DROWSY" if is_left_drowsy else "AWAKE",
@@ -932,17 +1009,19 @@ class SentinelPipelineWorker(QThread):
             gaze_v=round(r_gv, 2),
             gaze_sector=telemetry.eye_gaze_sector
         )
-        telemetry.confidence_pct = int(np.clip((prob_l_sleep + prob_r_sleep) / 2.0 * 100, 0, 100))
+        telemetry.confidence_pct = int(np.clip((prob_l_sleep + prob_r_sleep) * 50.0, 0, 100))
 
-        # 5. FUSED ATTENTION & DISTRACTION VS. MIRROR CHECK
-        # Head turned away or tilted far down/up
-        is_head_away = (abs(yaw) > 28.0) or (pitch > 22.0) or (pitch < -26.0)
+        # 5. FUSED ATTENTION & DISTRACTION VS. MIRROR CHECK VS. PHONE GLANCE
+        # Head turned away or tilted down/up
+        is_head_away = (abs(yaw) > 28.0) or (pitch > 19.0) or (pitch < -26.0)
 
-        # Eyeballs looking away ONLY evaluated when eyes are actually open (fixes M5)
-        is_eyes_away = eyes_open_for_gaze and ((abs(smooth_gh) > 0.38) or (smooth_gv > 0.45))
-        is_looking_down = (pitch > 22.0) or (eyes_open_for_gaze and smooth_gv > 0.45)
-
-        is_looking_away = is_head_away or is_eyes_away
+        # Eyeballs looking away (horizontal mirror/side glance OR downward phone glance)
+        # Suppressed when eyes are genuinely bilaterally closed so microsleeps never misclassify as distraction
+        is_eyes_away = (not frame_eyes_closed) and (
+            is_phone_glance or (eyes_open_for_gaze and ((abs(smooth_gh) > 0.38) or (smooth_gv > 0.38)))
+        )
+        is_looking_down = (not frame_eyes_closed) and is_phone_glance
+        is_looking_away = (not frame_eyes_closed) and (is_head_away or is_eyes_away)
 
         if is_looking_away:
             if self.head_away_start_time is None:
@@ -954,12 +1033,15 @@ class SentinelPipelineWorker(QThread):
                 if is_eyes_away and not is_head_away:
                     telemetry.distraction_state = "EYE GAZE OFF-ROAD"
                     telemetry.is_eye_distracted = True
+                elif is_looking_down:
+                    telemetry.distraction_state = "LOOKING DOWN (PHONE)"
+                    telemetry.is_eye_distracted = True
                 else:
                     telemetry.distraction_state = "DISTRACTED"
                     telemetry.is_eye_distracted = False
                 telemetry.is_distracted = True
             elif dist_dur >= 0.40:
-                # Only label horizontal checks as MIRROR CHECK; downward glances are phone/lap
+                # Only horizontal checks are safe MIRROR CHECK; downward glances are phone/lap
                 telemetry.distraction_state = "LOOKING DOWN (PHONE)" if is_looking_down else "MIRROR CHECK"
                 telemetry.is_distracted = False
                 telemetry.is_eye_distracted = False
@@ -980,9 +1062,7 @@ class SentinelPipelineWorker(QThread):
 
         telemetry.distraction_events = self.distraction_event_count
 
-        # 6. ROBUST DEBOUNCED CLOSURE EVALUATION (Bilateral Confirmation: AND logic)
-        frame_eyes_closed = is_left_drowsy and is_right_drowsy
-
+        # 6. CRISP BILATERAL CLOSURE & BLINK EVALUATION (Zero Blink-Tail Inflation)
         if frame_eyes_closed:
             self.consecutive_open_frames = 0
             if self.closure_start_time is None:
@@ -994,18 +1074,24 @@ class SentinelPipelineWorker(QThread):
             self.perclos_tracker.update(now, True)
         else:
             self.consecutive_open_frames += 1
-            # Log actual open state to PERCLOS so grace frames don't bias PERCLOS upward
+            # Always log actual open state to PERCLOS
             self.perclos_tracker.update(now, False)
             if self.closure_start_time is not None:
-                if self.consecutive_open_frames <= 3:
-                    closure_dur = now - self.closure_start_time
-                    telemetry.closure_duration = round(closure_dur, 2)
+                end_ts = self.last_closed_ts if self.last_closed_ts is not None else self.closure_start_time
+                closed_so_far = max(0.0, end_ts - self.closure_start_time)
+                open_elapsed = now - end_ts
+                # Only apply short time-based jitter grace (80ms) if closure is already sustained (>= 0.35s);
+                # normal blinks (< 0.35s) terminate immediately on reopen with zero artificial tail!
+                if closed_so_far >= 0.35 and open_elapsed <= self.closure_grace_sec:
+                    # Freeze displayed closure duration at last truly closed timestamp (don't count open time)
+                    telemetry.closure_duration = round(closed_so_far, 2)
                     telemetry.is_closed = True
                 else:
-                    end_ts = self.last_closed_ts if self.last_closed_ts is not None else now
-                    past_dur = max(0.0, end_ts - self.closure_start_time)
-                    if 0.08 <= past_dur < warning_closure_sec:
+                    # Measure true physical closure duration (+ half frame period for discrete sampling)
+                    past_dur = closed_so_far + min(dt, 0.05) * 0.5
+                    if 0.05 <= past_dur <= self.max_normal_blink_sec:
                         self.total_blinks += 1
+                        self.last_blink_duration_ms = round(past_dur * 1000.0, 1)
                         self.blink_timestamps.append(now)
                     elif past_dur >= critical_closure_sec:
                         self.microsleep_count += 1

@@ -28,10 +28,14 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QStackedWidget, QSlider, QFrame,
     QGridLayout, QGraphicsDropShadowEffect, QSizePolicy, QCheckBox,
-    QProgressBar
+    QProgressBar, QComboBox
 )
 
 from sentinel_engine import TelemetrySnapshot, EyeMetric, SentinelPipelineWorker
+from sentinel_i18n import (
+    SUPPORTED_LANGUAGES, is_rtl, get_ui_font_family, get_mono_font_family,
+    tr, translate_focus_state, translate_tier, translate_sector
+)
 
 
 # =====================================================================
@@ -78,6 +82,8 @@ class ChromeCameraHUDWidget(QWidget):
         
         self.current_frame: Optional[QImage] = None
         self.telemetry: TelemetrySnapshot = TelemetrySnapshot()
+        self.lang: str = "en"
+        self.font_family: str = "Segoe UI"
         self.laser_sweep_y = 0.0
         self.laser_dir = 1
         self.pulse_phase = 0.0
@@ -85,6 +91,11 @@ class ChromeCameraHUDWidget(QWidget):
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self._on_anim_tick)
         self.anim_timer.start(25)
+
+    def set_language(self, lang: str):
+        self.lang = lang
+        self.font_family = get_ui_font_family(lang)
+        self.update()
 
     def update_frame(self, q_img: QImage, telemetry: TelemetrySnapshot):
         self.current_frame = q_img
@@ -173,23 +184,23 @@ class ChromeCameraHUDWidget(QWidget):
         p.drawRoundedRect(tape_rect, 14, 14)
 
         # Sector Labels
-        p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+        p.setFont(QFont(self.font_family, 8 if is_rtl(self.lang) else 7, QFont.Bold))
         
         # Left Mirror sector
         is_l_mirror = (self.telemetry.head_yaw < -16 or self.telemetry.eye_gaze_h < -0.32)
         p.setPen(COLOR_AMBER if is_l_mirror else QColor(100, 116, 139))
-        p.drawText(QRectF(tape_x + 12, tape_y + 5, 85, 18), Qt.AlignCenter, "◀ L-MIRROR")
+        p.drawText(QRectF(tape_x + 8, tape_y + 4, 100, 20), Qt.AlignCenter, tr(self.lang, "hud_l_mirror"))
 
         # Road Center sector
         is_center = (abs(self.telemetry.head_yaw) <= 18 and abs(self.telemetry.eye_gaze_h) <= 0.30 and self.telemetry.eye_gaze_v <= 0.40)
         center_color = COLOR_EMERALD if is_center else QColor(100, 116, 139)
         p.setPen(center_color)
-        p.drawText(QRectF(tape_x + (tape_w - 90) // 2, tape_y + 5, 90, 18), Qt.AlignCenter, "◉ ROAD AHEAD")
+        p.drawText(QRectF(tape_x + (tape_w - 110) // 2, tape_y + 4, 110, 20), Qt.AlignCenter, tr(self.lang, "hud_road_ahead"))
 
         # Right Mirror sector
         is_r_mirror = (self.telemetry.head_yaw > 16 or self.telemetry.eye_gaze_h > 0.32)
         p.setPen(COLOR_AMBER if is_r_mirror else QColor(100, 116, 139))
-        p.drawText(QRectF(tape_x + tape_w - 97, tape_y + 5, 85, 18), Qt.AlignCenter, "R-MIRROR ▶")
+        p.drawText(QRectF(tape_x + tape_w - 108, tape_y + 4, 100, 20), Qt.AlignCenter, tr(self.lang, "hud_r_mirror"))
 
         # 1. HEAD ORIENTATION BEACON (Silver Needle Triangle)
         norm_yaw = float(np.clip(self.telemetry.head_yaw / 45.0, -1.0, 1.0))
@@ -224,16 +235,17 @@ class ChromeCameraHUDWidget(QWidget):
         ])
         p.drawPolygon(diamond)
 
-        # 3. Looking Down Warning Tag (e.g. Phone/Lap)
-        if self.telemetry.eye_gaze_v > 0.42:
-            tag_rect = QRectF(tape_x + (tape_w - 140) // 2, tape_y + tape_h + 4, 140, 18)
+        # 3. Looking Down Warning Tag (e.g. Phone/Lap — synced with engine phone-glance detector)
+        if self.telemetry.eye_gaze_sector == "LOOKING DOWN (PHONE)" or self.telemetry.distraction_state == "LOOKING DOWN (PHONE)":
+            tag_w = 220 if is_rtl(self.lang) else 155
+            tag_rect = QRectF(tape_x + (tape_w - tag_w) // 2, tape_y + tape_h + 4, tag_w, 20)
             p.fillRect(tag_rect, QColor(9, 14, 23, 220))
             tag_col = COLOR_CRIMSON if self.telemetry.distraction_duration >= 1.5 else COLOR_AMBER
             p.setPen(QPen(tag_col, 1))
             p.drawRoundedRect(tag_rect, 4, 4)
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+            p.setFont(QFont(self.font_family, 8 if is_rtl(self.lang) else 7, QFont.Bold))
             p.setPen(tag_col)
-            p.drawText(tag_rect, Qt.AlignCenter, "▼ EYES DOWN (PHONE/DASH)")
+            p.drawText(tag_rect, Qt.AlignCenter, tr(self.lang, "hud_eyes_down"))
 
     def _draw_laser_scan_beam(self, p: QPainter, off_x: int, off_y: int, dw: int, dh: int):
         cur_y = off_y + (self.laser_sweep_y % dh)
@@ -305,19 +317,20 @@ class ChromeCameraHUDWidget(QWidget):
                     p.drawEllipse(QPointF(rpx + vx, rpy + vy), 2, 2)
 
             # 4. Floating Chrome Pill Badge (Openness + Eye Gaze Sector)
-            badge_w = rw + 24
-            badge_rect = QRectF(cx - badge_w / 2, ry2 + 6, badge_w, 18)
+            badge_w = max(rw + 34, 110)
+            badge_rect = QRectF(cx - badge_w / 2, ry2 + 6, badge_w, 20)
             p.fillRect(badge_rect, QColor(9, 14, 23, 220))
             p.setPen(QPen(QColor(148, 163, 184, 100), 1))
             p.drawRoundedRect(badge_rect, 4, 4)
 
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+            p.setFont(QFont(self.font_family, 8 if is_rtl(self.lang) else 7, QFont.Bold))
             p.setPen(color)
+            side_lbl = tr(self.lang, "side_l") if label.upper().startswith("L") else tr(self.lang, "side_r")
             if is_drowsy:
-                txt = f"{label}: CLOSED"
+                txt = tr(self.lang, "hud_eye_closed_tag", side=side_lbl)
             else:
-                sector_short = eye.gaze_sector.replace("FORWARD ROAD", "ROAD").replace("LOOKING DOWN (PHONE)", "DOWN")
-                txt = f"{label}: {eye.aperture_pct}% | {sector_short}"
+                sector_short = translate_sector(self.lang, eye.gaze_sector)
+                txt = tr(self.lang, "hud_eye_open_tag", side=side_lbl, pct=eye.aperture_pct, sector=sector_short)
             p.drawText(badge_rect, Qt.AlignCenter, txt)
 
     def _draw_chrome_gyro(self, p: QPainter, cx: int, cy: int):
@@ -347,9 +360,9 @@ class ChromeCameraHUDWidget(QWidget):
             p.setBrush(QBrush(dot_col))
             p.drawEllipse(QPointF(yo, po), 4, 4)
 
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+            p.setFont(QFont(self.font_family, 8 if is_rtl(self.lang) else 7, QFont.Bold))
             p.setPen(CHROME_SILVER)
-            p.drawText(-22, radius + 14, "HEAD GYRO")
+            p.drawText(QRectF(-40, radius + 3, 80, 16), Qt.AlignCenter, tr(self.lang, "hud_head_gyro"))
         finally:
             p.restore()
 
@@ -367,37 +380,46 @@ class ChromeCameraHUDWidget(QWidget):
         p.drawLine(w - 10, h - 10, w - 10 - bl, h - 10)
         p.drawLine(w - 10, h - 10, w - 10, h - 10 - bl)
 
-        p.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        p.setFont(QFont(self.font_family, 9 if is_rtl(self.lang) else 8, QFont.Bold))
         p.setPen(CHROME_PLATINUM)
-        p.drawText(20, h - 16, "SENTINEL BIO-SENSORY HUD // ACTIVE")
+        align = (Qt.AlignAbsolute | Qt.AlignRight | Qt.AlignVCenter) if is_rtl(self.lang) else (Qt.AlignAbsolute | Qt.AlignLeft | Qt.AlignVCenter)
+        p.drawText(QRectF(20, h - 30, w - 40, 20), align, tr(self.lang, "hud_active_bar"))
 
     def _draw_hazard_strobe_banner(self, p: QPainter, w: int, h: int):
-        banner_h = 56
+        banner_h = 58
         by = 46
         banner_rect = QRectF(0, by, w, banner_h)
         
         flash_alpha = int(195 + 60 * math.sin(self.pulse_phase * 4))
         
-        if self.telemetry.alert_reason == "EYE_DISTRACTION" or "EYE GAZE" in self.telemetry.distraction_state:
+        if self.telemetry.alert_reason == "FACE_LOST_WHILE_DROWSY":
             bg_col = QColor(255, 30, 86, flash_alpha)
-            main_msg = f"⚠ EYE DISTRACTION: EYES OFF ROAD ({self.telemetry.distraction_duration:.1f}s)!"
-            sub_msg = f"HEAD IS FORWARD BUT EYEBALLS ARE DIVERTED [{self.telemetry.eye_gaze_sector}] — LOOK AT ROAD!"
+            main_msg = tr(self.lang, "hud_banner_face_lost_main")
+            sub_msg = tr(self.lang, "hud_banner_face_lost_sub")
+        elif self.telemetry.alert_reason == "EYE_DISTRACTION" or "EYE GAZE" in self.telemetry.distraction_state:
+            bg_col = QColor(255, 30, 86, flash_alpha)
+            main_msg = tr(self.lang, "hud_banner_eye_dist_main", dur=self.telemetry.distraction_duration)
+            sub_msg = tr(self.lang, "hud_banner_eye_dist_sub")
         elif self.telemetry.alert_reason == "DISTRACTION":
             bg_col = QColor(255, 30, 86, flash_alpha)
-            main_msg = f"⚠ DISTRACTION ALERT: HEAD TURNED AWAY ({self.telemetry.distraction_duration:.1f}s)!"
-            sub_msg = "FOCUS ON THE ROAD AHEAD IMMEDIATELY"
+            main_msg = tr(self.lang, "hud_banner_head_dist_main", dur=self.telemetry.distraction_duration)
+            sub_msg = tr(self.lang, "hud_banner_head_dist_sub")
         elif self.telemetry.alert_reason == "MICROSLEEP":
             bg_col = QColor(255, 30, 86, flash_alpha)
-            main_msg = f"⚠ CRITICAL WARNING: WAKE UP! (EYES CLOSED {self.telemetry.closure_duration:.1f}s)"
-            sub_msg = "PULL OVER TO A SAFE LOCATION IMMEDIATELY"
+            main_msg = tr(self.lang, "hud_banner_microsleep_main", dur=self.telemetry.closure_duration)
+            sub_msg = tr(self.lang, "hud_banner_microsleep_sub")
+        elif self.telemetry.alert_reason == "FATIGUE":
+            bg_col = QColor(255, 30, 86, flash_alpha)
+            main_msg = tr(self.lang, "hud_banner_fatigue_main", score=self.telemetry.composite_fatigue_score)
+            sub_msg = tr(self.lang, "hud_banner_fatigue_sub")
         elif self.telemetry.alert_reason == "COFFEE_ADVISORY" or self.telemetry.is_yawning:
             bg_col = QColor(245, 158, 11, flash_alpha)
-            main_msg = "☕ REST ADVISORY: ORAL YAWNING & FATIGUE DETECTED"
-            sub_msg = f"YAWN COUNT: {self.telemetry.yawn_count} | FATIGUE SCORE: {self.telemetry.composite_fatigue_score}/100"
+            main_msg = tr(self.lang, "hud_banner_coffee_main")
+            sub_msg = tr(self.lang, "hud_banner_coffee_sub")
         else:
             bg_col = QColor(245, 158, 11, flash_alpha)
-            main_msg = "⚠ ATTENTION: SLUGGISH APERTURE ADVISORY"
-            sub_msg = "REST ADVICE: TAKE A BREAK SOON"
+            main_msg = tr(self.lang, "hud_banner_warn_main")
+            sub_msg = tr(self.lang, "hud_banner_warn_sub")
 
         p.fillRect(banner_rect, bg_col)
 
@@ -406,20 +428,20 @@ class ChromeCameraHUDWidget(QWidget):
         for sx in range(0, w + banner_h, 24):
             p.drawLine(sx, by, sx - banner_h, by + banner_h)
 
-        p.setFont(QFont("Segoe UI", 13, QFont.Bold))
+        p.setFont(QFont(self.font_family, 13, QFont.Bold))
         p.setPen(Qt.white)
-        p.drawText(QRectF(0, by + 6, w, 22), Qt.AlignCenter, main_msg)
+        p.drawText(QRectF(0, by + 6, w, 24), Qt.AlignCenter, main_msg)
 
-        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
-        p.drawText(QRectF(0, by + 30, w, 18), Qt.AlignCenter, sub_msg)
+        p.setFont(QFont(self.font_family, 9, QFont.Bold))
+        p.drawText(QRectF(0, by + 32, w, 20), Qt.AlignCenter, sub_msg)
 
     def _draw_standby_visual(self, p: QPainter, w: int, h: int):
-        p.setFont(QFont("Segoe UI", 12, QFont.Bold))
+        p.setFont(QFont(self.font_family, 12, QFont.Bold))
         p.setPen(COLOR_CYAN_GLOW)
-        p.drawText(QRectF(0, h // 2 - 30, w, 30), Qt.AlignCenter, "INITIALIZING AI GUARDIAN VISION...")
-        p.setFont(QFont("Segoe UI", 10))
+        p.drawText(QRectF(0, h // 2 - 30, w, 30), Qt.AlignCenter, tr(self.lang, "hud_init_title"))
+        p.setFont(QFont(self.font_family, 10))
         p.setPen(CHROME_SILVER)
-        p.drawText(QRectF(0, h // 2 + 4, w, 30), Qt.AlignCenter, "Looking for operator facial anchors.")
+        p.drawText(QRectF(0, h // 2 + 4, w, 30), Qt.AlignCenter, tr(self.lang, "hud_init_sub"))
 
 
 # =====================================================================
@@ -433,21 +455,31 @@ class ChromeVigilanceCoreWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.alertness_pct = 100
-        self.status_title = "OPTIMAL"
+        self.lang = "en"
+        self.font_family = "Segoe UI"
+        self._status_key = "vig_optimal"
+        self.status_title = tr("en", "vig_optimal")
         self.setMinimumSize(175, 175)
+
+    def set_language(self, lang: str):
+        self.lang = lang
+        self.font_family = get_ui_font_family(lang)
+        self.status_title = tr(lang, self._status_key)
+        self.update()
 
     def set_alertness(self, score_0_to_1: float, alert_level: int, reason: str):
         self.alertness_pct = int(np.clip((1.0 - score_0_to_1) * 100, 0, 100))
         if alert_level == 3:
-            self.status_title = "DISTRACTED" if reason == "DISTRACTION" else "CRITICAL"
+            self._status_key = "vig_distracted" if reason in ("DISTRACTION", "EYE_DISTRACTION") else "vig_critical"
         elif alert_level == 2:
-            self.status_title = "WARNING"
+            self._status_key = "vig_warning"
         elif self.alertness_pct < 65:
-            self.status_title = "FATIGUED"
+            self._status_key = "vig_fatigued"
         elif self.alertness_pct < 85:
-            self.status_title = "ATTENTIVE"
+            self._status_key = "vig_attentive"
         else:
-            self.status_title = "OPTIMAL"
+            self._status_key = "vig_optimal"
+        self.status_title = tr(self.lang, self._status_key)
         self.update()
 
     def paintEvent(self, event):
@@ -482,19 +514,19 @@ class ChromeVigilanceCoreWidget(QWidget):
             p.drawArc(rect, int(-220 * 16), span)
 
             # Center Numerical Readout with Specular Chrome Highlight
-            p.setFont(QFont("Segoe UI", 27, QFont.Bold))
+            p.setFont(QFont(self.font_family, 27, QFont.Bold))
             p.setPen(CHROME_WHITE)
             p.drawText(QRectF(cx - side / 2, cy - 26, side, 34), Qt.AlignCenter, f"{self.alertness_pct}%")
 
             # Status Subtitle
-            p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+            p.setFont(QFont(self.font_family, 10 if is_rtl(self.lang) else 9, QFont.Bold))
             p.setPen(accent_color)
-            p.drawText(QRectF(cx - side / 2, cy + 12, side, 18), Qt.AlignCenter, self.status_title)
+            p.drawText(QRectF(cx - side / 2, cy + 12, side, 20), Qt.AlignCenter, self.status_title)
 
             # Bottom Chrome Tag
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+            p.setFont(QFont(self.font_family, 8 if is_rtl(self.lang) else 7, QFont.Bold))
             p.setPen(CHROME_SILVER)
-            p.drawText(QRectF(0, h - 14, w, 14), Qt.AlignCenter, "NEURAL VIGILANCE CORE")
+            p.drawText(QRectF(0, h - 16, w, 16), Qt.AlignCenter, tr(self.lang, "vig_caption"))
         finally:
             p.end()
 
@@ -505,22 +537,25 @@ class ChromeVigilanceCoreWidget(QWidget):
 
 class ChromeGazeFocusWidget(QWidget):
     """
-    Displays current Driver Multi-Modal Attention State:
-    - [ROAD AHEAD] (Safe, Emerald)
-    - [MIRROR CHECK: 0.8s] (Safe glance, Amber)
-    - [EYE GAZE OFF-ROAD: 1.8s] (Off-Road Eyeballs, Crimson)
-    - [DISTRACTION: 1.8s] (Head Turned Away, Crimson)
-    Features an integrated 2D Eye Gaze Radar Crosshair.
+    Displays current Driver Multi-Modal Attention State with an integrated
+    2D Eye Gaze Radar Crosshair (mirrors automatically in RTL layouts).
     """
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.lang = "en"
+        self.font_family = "Segoe UI"
         self.state = "FORWARD ROAD"
         self.duration = 0.0
         self.yaw = 0.0
         self.gaze_h = 0.0
         self.gaze_v = 0.0
         self.sector = "FORWARD ROAD"
-        self.setMinimumHeight(76)
+        self.setMinimumHeight(78)
+
+    def set_language(self, lang: str):
+        self.lang = lang
+        self.font_family = get_ui_font_family(lang)
+        self.update()
 
     def set_gaze(self, state: str, dur: float, yaw: float, gaze_h: float = 0.0, gaze_v: float = 0.0, sector: str = "FORWARD ROAD"):
         self.state = state
@@ -538,37 +573,51 @@ class ChromeGazeFocusWidget(QWidget):
         try:
             p.setRenderHint(QPainter.Antialiasing)
             w, h = self.width(), self.height()
+            rtl = is_rtl(self.lang)
             
             # Obsidian metallic card
             p.fillRect(0, 0, w, h, QColor(BG_CHROME_CARD))
             p.setPen(QPen(QColor(BORDER_DARK), 1))
             p.drawRoundedRect(0, 0, w - 1, h - 1, 6, 6)
 
-            if "DISTRACT" in self.state or "OFF-ROAD" in self.state:
+            sector_loc = translate_sector(self.lang, self.sector)
+            if "EYE GAZE" in self.state:
                 status_col = COLOR_CRIMSON
-                status_txt = f"⚠ {self.state}: {self.duration:.1f}s"
-                desc_txt = f"Head: {self.yaw:+.0f}° | Eyes: {self.sector} (>1.8s Danger!)"
+                status_txt = tr(self.lang, "gaze_dist_eye_title", dur=self.duration)
+                desc_txt = tr(self.lang, "gaze_dist_eye_desc", sector=sector_loc)
+            elif "DISTRACT" in self.state:
+                status_col = COLOR_CRIMSON
+                status_txt = tr(self.lang, "gaze_dist_head_title", dur=self.duration)
+                desc_txt = tr(self.lang, "gaze_dist_head_desc")
             elif self.state == "MIRROR CHECK":
                 status_col = COLOR_AMBER
-                status_txt = f"MIRROR GLANCE ({self.duration:.1f}s / 1.8s MAX)"
-                desc_txt = f"Checking {self.sector} (Safe Glance Window)"
+                status_txt = tr(self.lang, "gaze_mirror_title", dur=self.duration)
+                desc_txt = tr(self.lang, "gaze_mirror_desc")
+            elif self.state == "LOOKING DOWN (PHONE)" or self.sector == "LOOKING DOWN (PHONE)":
+                status_col = COLOR_AMBER
+                status_txt = tr(self.lang, "gaze_down_title")
+                desc_txt = tr(self.lang, "gaze_down_desc")
             else:
                 status_col = COLOR_EMERALD
-                status_txt = "ROAD AHEAD (FOCUS OPTIMAL)"
-                desc_txt = f"Head: {self.yaw:+.0f}° | Eye Gaze: {self.sector}"
+                status_txt = tr(self.lang, "gaze_forward_title")
+                desc_txt = tr(self.lang, "gaze_forward_desc")
 
-            p.setFont(QFont("Segoe UI", 10, QFont.Bold))
-            p.setPen(status_col)
-            p.drawText(12, 22, status_txt)
-
-            p.setFont(QFont("Segoe UI", 8))
-            p.setPen(CHROME_SILVER)
-            p.drawText(12, 40, desc_txt)
-
-            # Mini 2D Eye Gaze Radar Crosshair on Right
-            radar_s = 32
-            rx = w - radar_s - 14
+            # Mini 2D Eye Gaze Radar Crosshair (Left in RTL, Right in LTR)
+            radar_s = 34
+            rx = 10 if rtl else (w - radar_s - 10)
             ry = 12
+            text_x = (rx + radar_s + 8) if rtl else 10
+            text_w = w - radar_s - 28
+            text_align = (Qt.AlignAbsolute | Qt.AlignRight | Qt.AlignVCenter) if rtl else (Qt.AlignAbsolute | Qt.AlignLeft | Qt.AlignVCenter)
+
+            p.setFont(QFont(self.font_family, 9 if rtl else 10, QFont.Bold))
+            p.setPen(status_col)
+            p.drawText(QRectF(text_x, 8, text_w, 20), text_align, status_txt)
+
+            p.setFont(QFont(self.font_family, 8))
+            p.setPen(CHROME_SILVER)
+            p.drawText(QRectF(text_x, 29, text_w, 18), text_align, desc_txt)
+
             p.setPen(QPen(QColor(51, 65, 85), 1))
             p.setBrush(QBrush(QColor(9, 14, 23)))
             p.drawRoundedRect(rx, ry, radar_s, radar_s, 4, 4)
@@ -583,26 +632,39 @@ class ChromeGazeFocusWidget(QWidget):
             p.setBrush(QBrush(status_col))
             p.drawEllipse(QPointF(dot_x, dot_y), 3, 3)
 
-            # Progress bar towards 1.8s limit
+            # Progress bar towards 1.8s limit (grows right-to-left in RTL)
             bar_w = w - 24
-            p.fillRect(12, 56, bar_w, 4, QColor(30, 41, 59))
+            p.fillRect(12, 58, bar_w, 4, QColor(30, 41, 59))
             if self.duration > 0:
                 prog_w = int(min(self.duration / 1.80, 1.0) * bar_w)
-                p.fillRect(12, 56, prog_w, 4, status_col)
+                px = (12 + bar_w - prog_w) if rtl else 12
+                p.fillRect(px, 58, prog_w, 4, status_col)
         finally:
             p.end()
 
 
 # =====================================================================
-# 4. CHROME 1.5s EMERGENCY TIMER
+# 4. CHROME 2.0s EMERGENCY TIMER
 # =====================================================================
 
 class ChromeEmergencyTimerWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.lang = "en"
+        self.font_family = "Segoe UI"
         self.duration = 0.0
+        self.threshold_sec = 2.00
         self.is_closed = False
         self.setMinimumSize(140, 115)
+
+    def set_threshold(self, threshold_sec: float):
+        self.threshold_sec = max(0.50, float(threshold_sec))
+        self.update()
+
+    def set_language(self, lang: str):
+        self.lang = lang
+        self.font_family = get_ui_font_family(lang)
+        self.update()
 
     def set_duration(self, seconds: float, is_closed: bool):
         self.duration = seconds
@@ -625,21 +687,21 @@ class ChromeEmergencyTimerWidget(QWidget):
             p.drawEllipse(QPointF(cx, cy), radius, radius)
 
             # Emergency Countdown Arc
-            norm_val = min(self.duration / 2.00, 1.0)
+            norm_val = min(self.duration / self.threshold_sec, 1.0)
             span_angle = int(-360 * norm_val * 16)
-            sweep_col = COLOR_CRIMSON if self.duration >= 2.00 else (COLOR_AMBER if self.duration >= 0.70 else COLOR_EMERALD)
+            sweep_col = COLOR_CRIMSON if self.duration >= self.threshold_sec else (COLOR_AMBER if self.duration >= 0.55 else COLOR_EMERALD)
             p.setPen(QPen(sweep_col, 6, Qt.SolidLine, Qt.RoundCap))
             p.drawArc(rect, 90 * 16, span_angle)
 
             # Numerical Seconds
             p.setFont(QFont("Consolas", 15, QFont.Bold))
-            p.setPen(COLOR_CRIMSON if self.duration >= 2.00 else CHROME_WHITE)
+            p.setPen(COLOR_CRIMSON if self.duration >= self.threshold_sec else CHROME_WHITE)
             p.drawText(QRectF(cx - radius, cy - 14, radius * 2, 28), Qt.AlignCenter, f"{self.duration:.2f}s")
 
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
+            p.setFont(QFont(self.font_family, 8 if is_rtl(self.lang) else 7, QFont.Bold))
             p.setPen(CHROME_SILVER)
-            cap = "2.0s MICRO-SLEEP ALARM" if not self.is_closed else "EYES CLOSED COUNTDOWN"
-            p.drawText(0, h - 8, w, 14, Qt.AlignCenter, cap)
+            cap = tr(self.lang, "timer_active") if self.is_closed else tr(self.lang, "timer_idle")
+            p.drawText(QRectF(0, h - 16, w, 16), Qt.AlignCenter, cap)
         finally:
             p.end()
 
@@ -651,9 +713,16 @@ class ChromeEmergencyTimerWidget(QWidget):
 class ChromeVitalWaveformWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.lang = "en"
+        self.font_family = "Segoe UI"
         self.history = deque(maxlen=180)
         self.setMinimumHeight(65)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_language(self, lang: str):
+        self.lang = lang
+        self.font_family = get_ui_font_family(lang)
+        self.update()
 
     def add_sample(self, fatigue_val: float):
         self.history.append(fatigue_val)
@@ -682,9 +751,10 @@ class ChromeVitalWaveformWidget(QWidget):
             thresh_y = int(h * (1.0 - 0.50))
             p.setPen(QPen(QColor(245, 158, 11, 90), 1, Qt.DashLine))
             p.drawLine(0, thresh_y, w, thresh_y)
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-            p.setPen(QColor(245, 158, 11, 140))
-            p.drawText(8, thresh_y - 2, "SAFETY THRESHOLD")
+            p.setFont(QFont(self.font_family, 8 if is_rtl(self.lang) else 7, QFont.Bold))
+            p.setPen(QColor(245, 158, 11, 160))
+            align = (Qt.AlignAbsolute | Qt.AlignRight | Qt.AlignBottom) if is_rtl(self.lang) else (Qt.AlignAbsolute | Qt.AlignLeft | Qt.AlignBottom)
+            p.drawText(QRectF(8, thresh_y - 16, w - 16, 15), align, tr(self.lang, "wave_thresh"))
 
             if len(self.history) < 2:
                 return
@@ -733,6 +803,7 @@ class SentinelMainWindow(QMainWindow):
             QFrame {{ border: none; }}
         """)
 
+        self.lang = "en"
         self.telemetry_history = deque(maxlen=18000)  # Bounded ~1 hr @ 5 Hz (fixes unbounded RAM growth)
         self._last_log_time: float = 0.0
 
@@ -741,6 +812,7 @@ class SentinelMainWindow(QMainWindow):
         self.worker.error_signal.connect(self.on_worker_error)
 
         self._init_layout()
+        self.apply_language("en")
         self.worker.start()
 
     def closeEvent(self, event):
@@ -793,15 +865,15 @@ class SentinelMainWindow(QMainWindow):
         logo_icon.setStyleSheet("font-size: 16px; margin-right: 4px;")
         brand_row.addWidget(logo_icon)
 
-        title_lbl = QLabel("SENTINEL // CHROME COPILOT")
-        title_lbl.setStyleSheet(f"font-size: 15px; font-weight: bold; letter-spacing: 2px; color: {CHROME_WHITE.name()};")
-        brand_row.addWidget(title_lbl)
+        self.title_lbl = QLabel("SENTINEL // CHROME COPILOT")
+        self.title_lbl.setStyleSheet(f"font-size: 15px; font-weight: bold; letter-spacing: 2px; color: {CHROME_WHITE.name()};")
+        brand_row.addWidget(self.title_lbl)
         brand_row.addStretch()
         title_box.addLayout(brand_row)
 
-        sub_lbl = QLabel("BIO-SENSORY DRIVER SHIELD // 2.0S MICRO-SLEEP & 1.8S DISTRACTION SENSOR")
-        sub_lbl.setStyleSheet("font-size: 8px; color: #64748B; letter-spacing: 1.5px;")
-        title_box.addWidget(sub_lbl)
+        self.sub_lbl = QLabel("BIO-SENSORY DRIVER SHIELD // 2.0S MICRO-SLEEP & 1.8S DISTRACTION SENSOR")
+        self.sub_lbl.setStyleSheet("font-size: 8px; color: #64748B; letter-spacing: 1.5px;")
+        title_box.addWidget(self.sub_lbl)
         hbox.addLayout(title_box)
 
         hbox.addStretch()
@@ -822,46 +894,50 @@ class SentinelMainWindow(QMainWindow):
         self.fps_lbl.setStyleSheet("background: #0E1524; border: 1px solid #1E293B; border-radius: 14px; padding: 5px 12px; font-size: 10px; font-weight: bold; color: #38BDF8;")
         hbox.addWidget(self.fps_lbl)
 
+        # Language Selector (English / Arabic RTL / Kurdish Sorani RTL)
+        self.lang_combo = QComboBox()
+        for code, display_name in SUPPORTED_LANGUAGES:
+            self.lang_combo.addItem(display_name, code)
+        self.lang_combo.setMinimumWidth(128)
+        self.lang_combo.setStyleSheet("""
+            QComboBox {
+                background: #0E1524;
+                border: 1px solid #00F2FE;
+                border-radius: 14px;
+                padding: 4px 12px;
+                font-size: 10px;
+                font-weight: bold;
+                color: #F8FAFC;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 18px;
+            }
+            QComboBox QAbstractItemView {
+                background: #0E1524;
+                border: 1px solid #334155;
+                color: #F8FAFC;
+                selection-background-color: #00F2FE;
+                selection-color: #05070D;
+            }
+        """)
+        self.lang_combo.currentIndexChanged.connect(
+            lambda idx: self.apply_language(self.lang_combo.itemData(idx))
+        )
+        hbox.addWidget(self.lang_combo)
+
         return bar
 
     def _build_left_rail(self) -> QWidget:
-        rail = QFrame()
-        rail.setFixedWidth(168)
-        rail.setStyleSheet(f"""
-            QFrame {{
-                background: {BG_CHROME_PANEL};
-                border: 1px solid {BORDER_DARK};
-                border-radius: 8px;
-            }}
-            QPushButton {{
-                background: transparent;
-                border: 1px solid transparent;
-                border-radius: 6px;
-                padding: 11px 12px;
-                text-align: left;
-                font-size: 10px;
-                font-weight: bold;
-                letter-spacing: 1px;
-                color: #94A3B8;
-            }}
-            QPushButton:hover {{
-                background: #1E293B;
-                color: #F8FAFC;
-                border-color: #334155;
-            }}
-            QPushButton:checked {{
-                background: rgba(0, 242, 254, 0.12);
-                border-color: {COLOR_CYAN_GLOW.name()};
-                color: {COLOR_CYAN_GLOW.name()};
-            }}
-        """)
-        vbox = QVBoxLayout(rail)
+        self.left_rail = QFrame()
+        self.left_rail.setFixedWidth(182)
+        vbox = QVBoxLayout(self.left_rail)
         vbox.setContentsMargins(10, 14, 10, 14)
         vbox.setSpacing(8)
 
-        dock_lbl = QLabel("NAVIGATION DOCK")
-        dock_lbl.setStyleSheet("font-size: 8px; font-weight: bold; letter-spacing: 1.5px; color: #475569; margin-bottom: 4px;")
-        vbox.addWidget(dock_lbl)
+        self.dock_lbl = QLabel("NAVIGATION DOCK")
+        self.dock_lbl.setStyleSheet("font-size: 8px; font-weight: bold; letter-spacing: 1.5px; color: #475569; margin-bottom: 4px;")
+        vbox.addWidget(self.dock_lbl)
 
         self.btn_nav_hud = QPushButton("👁 LIVE COPILOT")
         self.btn_nav_hud.setCheckable(True)
@@ -886,52 +962,29 @@ class SentinelMainWindow(QMainWindow):
 
         vbox.addStretch()
 
-        tools_lbl = QLabel("DIAGNOSTIC CONTROLS")
-        tools_lbl.setStyleSheet("font-size: 8px; font-weight: bold; letter-spacing: 1.5px; color: #475569; margin-bottom: 2px;")
-        vbox.addWidget(tools_lbl)
+        self.tools_lbl = QLabel("DIAGNOSTIC CONTROLS")
+        self.tools_lbl.setStyleSheet("font-size: 8px; font-weight: bold; letter-spacing: 1.5px; color: #475569; margin-bottom: 2px;")
+        vbox.addWidget(self.tools_lbl)
 
         self.btn_calib = QPushButton("🎯 CALIBRATE GAZE")
-        self.btn_calib.setStyleSheet("""
-            QPushButton {
-                background: rgba(0, 242, 254, 0.12);
-                border: 1px solid #00F2FE;
-                border-radius: 6px;
-                padding: 10px 10px;
-                text-align: center;
-                font-size: 9px;
-                font-weight: bold;
-                letter-spacing: 0.8px;
-                color: #00F2FE;
-            }
-            QPushButton:hover {
-                background: rgba(0, 242, 254, 0.25);
-                color: #FFFFFF;
-                border-color: #38BDF8;
-            }
-            QPushButton:pressed {
-                background: #00F2FE;
-                color: #07090E;
-            }
-        """)
         self.btn_calib.clicked.connect(self._on_calibrate_clicked)
         vbox.addWidget(self.btn_calib)
 
-        btn_test_audio = QPushButton("🔊 TEST ALARM")
-        btn_test_audio.setStyleSheet("background: rgba(245, 158, 11, 0.15); border: 1px solid #F59E0B; color: #F59E0B; text-align: center; border-radius: 6px; font-size: 9px; font-weight: bold; padding: 10px 10px;")
-        btn_test_audio.clicked.connect(self.worker.test_audio)
-        vbox.addWidget(btn_test_audio)
+        self.btn_test_audio = QPushButton("🔊 TEST ALARM")
+        self.btn_test_audio.clicked.connect(self.worker.test_audio)
+        vbox.addWidget(self.btn_test_audio)
 
         self.mute_check = QCheckBox("MUTE AUDIO")
         self.mute_check.setStyleSheet("font-size: 9px; font-weight: bold; color: #94A3B8; padding: 4px;")
         self.mute_check.toggled.connect(lambda val: self.worker.set_muted(val))
         vbox.addWidget(self.mute_check)
 
-        return rail
+        return self.left_rail
 
     def _on_calibrate_clicked(self):
         self.worker.calibrate_gaze()
-        self.shield_status_lbl.setText("🎯 GAZE CALIBRATED TO ROAD CENTER")
-        self.shield_status_lbl.setStyleSheet("background: rgba(0, 242, 254, 0.25); border: 1px solid #00F2FE; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #00F2FE;")
+        self.shield_status_lbl.setText(tr(self.lang, "btn_calib_done"))
+        self._set_style_cached(self.shield_status_lbl, "_last_shield_style", "background: rgba(0, 242, 254, 0.25); border: 1px solid #00F2FE; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #00F2FE;")
 
     def _switch_tab(self, index: int, active_btn: QPushButton):
         self.center_stack.setCurrentIndex(index)
@@ -952,17 +1005,20 @@ class SentinelMainWindow(QMainWindow):
         vbox.setSpacing(10)
 
         # 1. Liquid Chrome Vigilance Core
-        vbox.addWidget(self._make_section_header("NEURAL VIGILANCE CORE"))
+        self.sec_hdr_vigilance = self._make_section_header("NEURAL VIGILANCE CORE")
+        vbox.addWidget(self.sec_hdr_vigilance)
         self.vigilance_core = ChromeVigilanceCoreWidget()
         vbox.addWidget(self.vigilance_core, alignment=Qt.AlignCenter)
 
         # 2. Road Focus & Mirror Awareness Sensor
-        vbox.addWidget(self._make_section_header("GAZE & MIRROR AWARENESS"))
+        self.sec_hdr_gaze = self._make_section_header("GAZE & MIRROR AWARENESS")
+        vbox.addWidget(self.sec_hdr_gaze)
         self.gaze_widget = ChromeGazeFocusWidget()
         vbox.addWidget(self.gaze_widget)
 
         # 3. Dual Eye Scanner Bars
-        vbox.addWidget(self._make_section_header("OPTICAL APERTURE"))
+        self.sec_hdr_aperture = self._make_section_header("OPTICAL APERTURE")
+        vbox.addWidget(self.sec_hdr_aperture)
         eyes_card = QFrame()
         eyes_card.setStyleSheet("background: #0E1524; border: 1px solid #1E293B; border-radius: 6px; padding: 6px;")
         eyes_layout = QVBoxLayout(eyes_card)
@@ -970,10 +1026,12 @@ class SentinelMainWindow(QMainWindow):
 
         # Left Eye
         l_row = QHBoxLayout()
-        l_row.addWidget(QLabel("LEFT EYE:"))
+        self.lbl_left_eye_title = QLabel("LEFT EYE:")
+        l_row.addWidget(self.lbl_left_eye_title)
+        l_row.addStretch()
         self.lbl_l_state = QLabel("100% OPEN")
         self.lbl_l_state.setStyleSheet("font-weight: bold; color: #34D399; font-size: 11px;")
-        l_row.addWidget(self.lbl_l_state, alignment=Qt.AlignRight)
+        l_row.addWidget(self.lbl_l_state)
         eyes_layout.addLayout(l_row)
 
         self.bar_left_eye = QProgressBar()
@@ -986,10 +1044,12 @@ class SentinelMainWindow(QMainWindow):
 
         # Right Eye
         r_row = QHBoxLayout()
-        r_row.addWidget(QLabel("RIGHT EYE:"))
+        self.lbl_right_eye_title = QLabel("RIGHT EYE:")
+        r_row.addWidget(self.lbl_right_eye_title)
+        r_row.addStretch()
         self.lbl_r_state = QLabel("100% OPEN")
         self.lbl_r_state.setStyleSheet("font-weight: bold; color: #34D399; font-size: 11px;")
-        r_row.addWidget(self.lbl_r_state, alignment=Qt.AlignRight)
+        r_row.addWidget(self.lbl_r_state)
         eyes_layout.addLayout(r_row)
 
         self.bar_right_eye = QProgressBar()
@@ -1003,7 +1063,8 @@ class SentinelMainWindow(QMainWindow):
         vbox.addWidget(eyes_card)
 
         # 4. 2.0s Emergency Timer Ring
-        vbox.addWidget(self._make_section_header("2.0s MICRO-SLEEP ALARM"))
+        self.sec_hdr_alarm = self._make_section_header("2.0s MICRO-SLEEP ALARM")
+        vbox.addWidget(self.sec_hdr_alarm)
         self.emergency_timer_widget = ChromeEmergencyTimerWidget()
         vbox.addWidget(self.emergency_timer_widget, alignment=Qt.AlignCenter)
 
@@ -1068,37 +1129,41 @@ class SentinelMainWindow(QMainWindow):
         vbox = QVBoxLayout(page)
         vbox.setSpacing(16)
 
-        lbl = QLabel("TRIP SAFETY & FATIGUE SCOREBOARD")
-        lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {CHROME_WHITE.name()};")
-        vbox.addWidget(lbl)
+        self.trip_title_lbl = QLabel("TRIP SAFETY & FATIGUE SCOREBOARD")
+        self.trip_title_lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {CHROME_WHITE.name()};")
+        vbox.addWidget(self.trip_title_lbl)
 
-        desc = QLabel("Comprehensive telemetry overview of driver alertness, mirror scans, oral yawns, and road gaze focus.")
-        desc.setStyleSheet("color: #94A3B8; font-size: 12px; margin-bottom: 8px;")
-        vbox.addWidget(desc)
+        self.trip_desc_lbl = QLabel("Comprehensive telemetry overview of driver alertness, mirror scans, oral yawns, and road gaze focus.")
+        self.trip_desc_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; margin-bottom: 8px;")
+        self.trip_desc_lbl.setWordWrap(True)
+        vbox.addWidget(self.trip_desc_lbl)
 
         grid = QGridLayout()
         grid.setSpacing(14)
 
-        def _make_metric_card(title: str, val_text: str, color_hex: str):
+        self._trip_card_titles: List[Tuple[QLabel, str]] = []
+
+        def _make_metric_card(title_key: str, val_text: str, color_hex: str):
             c = QFrame()
             c.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 8px; padding: 14px;")
             l = QVBoxLayout(c)
-            t = QLabel(title)
+            t = QLabel(tr(self.lang, title_key))
             t.setStyleSheet("font-size: 9px; font-weight: bold; letter-spacing: 1px; color: #64748B;")
             v = QLabel(val_text)
             v.setStyleSheet(f"font-size: 19px; font-weight: bold; font-family: Consolas; color: {color_hex}; margin-top: 4px;")
             l.addWidget(t)
             l.addWidget(v)
+            self._trip_card_titles.append((t, title_key))
             return c, v
 
-        c_time, self.trip_card_time = _make_metric_card("JOURNEY DURATION", "00:00:00", "#38BDF8")
-        c_blink, self.trip_card_blinks = _make_metric_card("BLINK FREQUENCY", "0.0 / min", "#F1F5F9")
-        c_sleep, self.trip_card_microsleeps = _make_metric_card("MICRO-SLEEP INCIDENTS", "0 EVENTS", "#FF1E56")
-        c_dist, self.trip_card_distractions = _make_metric_card("DISTRACTIONS (>1.8s)", "0 EVENTS", "#F59E0B")
-        c_yawn, self.trip_card_yawns = _make_metric_card("ORAL YAWN COUNT", "0 YAWNS", "#F59E0B")
-        c_score, self.trip_card_score = _make_metric_card("FATIGUE INDEX (0-100)", "0 / 100", "#34D399")
-        c_alert, self.trip_card_alertness = _make_metric_card("VIGILANCE CORE", "100%", "#10B981")
-        c_focus, self.trip_card_focus = _make_metric_card("CURRENT ROAD GAZE", "FORWARD ROAD", "#00F2FE")
+        c_time, self.trip_card_time = _make_metric_card("card_drive_time", "00:00:00", "#38BDF8")
+        c_blink, self.trip_card_blinks = _make_metric_card("card_blink_rate", "0.0 / min", "#F1F5F9")
+        c_sleep, self.trip_card_microsleeps = _make_metric_card("card_microsleeps", "0 EVENTS", "#FF1E56")
+        c_dist, self.trip_card_distractions = _make_metric_card("card_distractions", "0 EVENTS", "#F59E0B")
+        c_yawn, self.trip_card_yawns = _make_metric_card("card_yawns", "0 YAWNS", "#F59E0B")
+        c_score, self.trip_card_score = _make_metric_card("card_fatigue_idx", "0 / 100", "#34D399")
+        c_alert, self.trip_card_alertness = _make_metric_card("card_alertness", "100%", "#10B981")
+        c_focus, self.trip_card_focus = _make_metric_card("card_road_focus", "FORWARD ROAD", "#00F2FE")
 
         grid.addWidget(c_time, 0, 0)
         grid.addWidget(c_blink, 0, 1)
@@ -1114,19 +1179,20 @@ class SentinelMainWindow(QMainWindow):
         verdict_card = QFrame()
         verdict_card.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 8px; padding: 14px; margin-top: 6px;")
         v_layout = QVBoxLayout(verdict_card)
-        v_title = QLabel("AI COPILOT VERDICT & ADVISORY")
-        v_title.setStyleSheet("font-size: 10px; font-weight: bold; letter-spacing: 1.2px; color: #38BDF8;")
+        self.trip_verdict_title_lbl = QLabel("AI COPILOT VERDICT & ADVISORY")
+        self.trip_verdict_title_lbl.setStyleSheet("font-size: 10px; font-weight: bold; letter-spacing: 1.2px; color: #38BDF8;")
         self.trip_verdict_lbl = QLabel("Optimal Driver Status: High vigilance detected. Gaze is locked on the road ahead with healthy mirror scans.")
         self.trip_verdict_lbl.setStyleSheet("font-size: 12px; color: #E2E8F0; margin-top: 4px; font-weight: bold;")
-        v_layout.addWidget(v_title)
+        self.trip_verdict_lbl.setWordWrap(True)
+        v_layout.addWidget(self.trip_verdict_title_lbl)
         v_layout.addWidget(self.trip_verdict_lbl)
         vbox.addWidget(verdict_card)
 
         # Euro NCAP EDR Black-Box CSV Export Row
         export_row = QHBoxLayout()
         export_row.setSpacing(12)
-        btn_export = QPushButton("📥 EXPORT BLACK-BOX TELEMETRY (CSV)")
-        btn_export.setStyleSheet(f"""
+        self.btn_export = QPushButton("📥 EXPORT BLACK-BOX TELEMETRY (CSV)")
+        self.btn_export.setStyleSheet(f"""
             QPushButton {{
                 background: rgba(0, 242, 254, 0.12);
                 border: 1px solid #00F2FE;
@@ -1135,18 +1201,18 @@ class SentinelMainWindow(QMainWindow):
                 padding: 11px 16px;
                 border-radius: 6px;
                 font-size: 10px;
-                letter-spacing: 0.8px;
             }}
             QPushButton:hover {{
                 background: #00F2FE;
                 color: #07090E;
             }}
         """)
-        btn_export.clicked.connect(self._export_telemetry_csv)
-        export_row.addWidget(btn_export, stretch=2)
+        self.btn_export.clicked.connect(self._export_telemetry_csv)
+        export_row.addWidget(self.btn_export, stretch=2)
 
         self.export_status_lbl = QLabel("Euro NCAP compliant session audit log (ready to export)")
-        self.export_status_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; font-family: Consolas;")
+        self.export_status_lbl.setStyleSheet("color: #94A3B8; font-size: 10px;")
+        self.export_status_lbl.setWordWrap(True)
         export_row.addWidget(self.export_status_lbl, stretch=3)
         vbox.addLayout(export_row)
 
@@ -1155,10 +1221,11 @@ class SentinelMainWindow(QMainWindow):
 
     def _export_telemetry_csv(self):
         if not self.telemetry_history:
-            self.shield_status_lbl.setText("⚠ NO TELEMETRY DATA LOGGED YET")
-            self.shield_status_lbl.setStyleSheet("background: rgba(245, 158, 11, 0.2); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;")
+            self.export_status_lbl.setText(tr(self.lang, "export_empty"))
+            self.shield_status_lbl.setText(tr(self.lang, "export_empty"))
+            self._set_style_cached(self.shield_status_lbl, "_last_shield_style", "background: rgba(245, 158, 11, 0.2); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;")
             return
-        
+
         filename = f"journey_telemetry_{int(time.time())}.csv"
         try:
             fieldnames = list(self.telemetry_history[0].keys())
@@ -1166,107 +1233,55 @@ class SentinelMainWindow(QMainWindow):
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                 writer.writeheader()
                 writer.writerows(self.telemetry_history)
-            
-            self.export_status_lbl.setText(f"✓ Saved {len(self.telemetry_history)} records to: {filename}")
-            self.shield_status_lbl.setText(f"✓ TELEMETRY EXPORTED: {filename}")
-            self.shield_status_lbl.setStyleSheet("background: rgba(16, 185, 129, 0.2); border: 1px solid #10B981; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #34D399;")
+
+            saved_msg = tr(self.lang, "export_saved", count=len(self.telemetry_history), filename=filename)
+            self.export_status_lbl.setText(saved_msg)
+            self.shield_status_lbl.setText(saved_msg)
+            self._set_style_cached(self.shield_status_lbl, "_last_shield_style", "background: rgba(16, 185, 129, 0.2); border: 1px solid #10B981; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #34D399;")
             print(f"[Sentinel] Exported {len(self.telemetry_history)} telemetry rows to {os.path.abspath(filename)}")
         except Exception as e:
-            self.export_status_lbl.setText(f"Export failed: {e}")
+            self.export_status_lbl.setText(tr(self.lang, "export_failed", err=e))
 
     def _build_ai_brain_page(self) -> QWidget:
         page = QFrame()
         page.setStyleSheet(f"background: {BG_CHROME_CARD}; border: 1px solid {BORDER_DARK}; border-radius: 8px; padding: 24px;")
         vbox = QVBoxLayout(page)
 
-        lbl = QLabel("HOW THE SENTINEL COPILOT PROTECTS YOU")
-        lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {CHROME_WHITE.name()};")
-        vbox.addWidget(lbl)
+        self.guide_title_lbl = QLabel("HOW THE SENTINEL COPILOT PROTECTS YOU")
+        self.guide_title_lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {CHROME_WHITE.name()};")
+        vbox.addWidget(self.guide_title_lbl)
 
-        desc = QLabel("Sentinel acts as an intelligent co-driver, tracking your alertness and head orientation while fully respecting normal mirror checks.")
-        desc.setStyleSheet("color: #94A3B8; font-size: 12px; margin-bottom: 20px;")
-        vbox.addWidget(desc)
+        self.guide_desc_lbl = QLabel("Sentinel acts as an intelligent co-driver, tracking your alertness and head orientation while fully respecting normal mirror checks.")
+        self.guide_desc_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; margin-bottom: 20px;")
+        self.guide_desc_lbl.setWordWrap(True)
+        vbox.addWidget(self.guide_desc_lbl)
 
         cards_layout = QGridLayout()
         cards_layout.setSpacing(14)
 
-        # Card 1: Mirror Check Tolerance
-        c1 = QFrame()
-        c1.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 6px; padding: 14px;")
-        l1 = QVBoxLayout(c1)
-        t1 = QLabel("1. Mirror-Check Intelligent Tolerance")
-        t1.setStyleSheet("font-weight: bold; color: #F59E0B; font-size: 12px;")
-        p1 = QLabel("Checking side or rearview mirrors is normal driving behavior. Glances under 1.8 seconds are recognized as safe and never trigger false alarms.")
-        p1.setStyleSheet("color: #94A3B8; font-size: 10px;")
-        p1.setWordWrap(True)
-        l1.addWidget(t1)
-        l1.addWidget(p1)
-        cards_layout.addWidget(c1, 0, 0)
-
-        # Card 2: 1.8s Distraction Alarm
-        c2 = QFrame()
-        c2.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 6px; padding: 14px;")
-        l2 = QVBoxLayout(c2)
-        t2 = QLabel("2. 1.8-Second Distraction Lifesaver")
-        t2.setStyleSheet("font-weight: bold; color: #FF1E56; font-size: 12px;")
-        p2 = QLabel("Looking away from the road (e.g. texting or rubbernecking) for 1.8 seconds continuous triggers an urgent alert to return eyes to the road.")
-        p2.setStyleSheet("color: #94A3B8; font-size: 10px;")
-        p2.setWordWrap(True)
-        l2.addWidget(t2)
-        l2.addWidget(p2)
-        cards_layout.addWidget(c2, 0, 1)
-
-        # Card 3: 1.5s Micro-sleep Alarm
-        c3 = QFrame()
-        c3.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 6px; padding: 14px;")
-        l3 = QVBoxLayout(c3)
-        t3 = QLabel("3. 2.0-Second Micro-Sleep Sensor")
-        t3.setStyleSheet("font-weight: bold; color: #00F2FE; font-size: 12px;")
-        p3 = QLabel("Continuous eye closure for 2.0 seconds immediately sounds the dual-tone cockpit emergency siren to snap the driver awake.")
-        p3.setStyleSheet("color: #94A3B8; font-size: 10px;")
-        p3.setWordWrap(True)
-        l3.addWidget(t3)
-        l3.addWidget(p3)
-        cards_layout.addWidget(c3, 1, 0)
-
-        # Card 4: 100% On-Device Privacy
-        c4 = QFrame()
-        c4.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 6px; padding: 14px;")
-        l4 = QVBoxLayout(c4)
-        t4 = QLabel("4. 100% Private & Local Processing")
-        t4.setStyleSheet("font-weight: bold; color: #10B981; font-size: 12px;")
-        p4 = QLabel("Zero video or telemetry ever leaves your computer. All neural and biometric calculations occur locally in real time.")
-        p4.setStyleSheet("color: #94A3B8; font-size: 10px;")
-        p4.setWordWrap(True)
-        l4.addWidget(t4)
-        l4.addWidget(p4)
-        cards_layout.addWidget(c4, 1, 1)
-
-        # Card 5: ConvNeXt-Tiny Deep Vision Backbone
-        c5 = QFrame()
-        c5.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 6px; padding: 14px;")
-        l5 = QVBoxLayout(c5)
-        t5 = QLabel("5. ConvNeXt-Tiny Deep Vision Backbone")
-        t5.setStyleSheet("font-weight: bold; color: #C084FC; font-size: 12px;")
-        p5 = QLabel("Modern 7x7 depthwise convolutions and inverted bottlenecks achieving 98.29% subject-disjoint test accuracy (99.17% recall), accelerated with FP16 Tensor Cores on NVIDIA RTX 5060.")
-        p5.setStyleSheet("color: #94A3B8; font-size: 10px;")
-        p5.setWordWrap(True)
-        l5.addWidget(t5)
-        l5.addWidget(p5)
-        cards_layout.addWidget(c5, 2, 0)
-
-        # Card 6: Optical Iris Gaze Vector Tracking
-        c6 = QFrame()
-        c6.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 6px; padding: 14px;")
-        l6 = QVBoxLayout(c6)
-        t6 = QLabel("6. Optical Iris Gaze & Distraction Vector")
-        t6.setStyleSheet("font-weight: bold; color: #00F2FE; font-size: 12px;")
-        p6 = QLabel("Calculates exact eyeball pupil-to-canthi ratios in real time. Accurately detects phone-glancing and lap diversion even when the driver's head is straight.")
-        p6.setStyleSheet("color: #94A3B8; font-size: 10px;")
-        p6.setWordWrap(True)
-        l6.addWidget(t6)
-        l6.addWidget(p6)
-        cards_layout.addWidget(c6, 2, 1)
+        self._guide_cards: List[Tuple[QLabel, QLabel, str, str]] = []
+        guide_specs = [
+            (0, 0, "#F59E0B", "guide_c1_t", "guide_c1_p"),
+            (0, 1, "#FF1E56", "guide_c2_t", "guide_c2_p"),
+            (1, 0, "#00F2FE", "guide_c3_t", "guide_c3_p"),
+            (1, 1, "#10B981", "guide_c4_t", "guide_c4_p"),
+            (2, 0, "#C084FC", "guide_c5_t", "guide_c5_p"),
+            (2, 1, "#00F2FE", "guide_c6_t", "guide_c6_p"),
+        ]
+        for row_i, col_i, col_hex, t_key, p_key in guide_specs:
+            card = QFrame()
+            card.setStyleSheet("background: #090E17; border: 1px solid #1E293B; border-radius: 6px; padding: 14px;")
+            cl = QVBoxLayout(card)
+            t_lbl = QLabel(tr(self.lang, t_key))
+            t_lbl.setStyleSheet(f"font-weight: bold; color: {col_hex}; font-size: 12px;")
+            t_lbl.setWordWrap(True)
+            p_lbl = QLabel(tr(self.lang, p_key))
+            p_lbl.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            p_lbl.setWordWrap(True)
+            cl.addWidget(t_lbl)
+            cl.addWidget(p_lbl)
+            cards_layout.addWidget(card, row_i, col_i)
+            self._guide_cards.append((t_lbl, p_lbl, t_key, p_key))
 
         vbox.addLayout(cards_layout)
         vbox.addStretch()
@@ -1306,21 +1321,22 @@ class SentinelMainWindow(QMainWindow):
         vbox = QVBoxLayout(page)
         vbox.setSpacing(14)
 
-        lbl = QLabel("COPILOT SENSITIVITY & PREFERENCES")
-        lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {CHROME_WHITE.name()};")
-        vbox.addWidget(lbl)
+        self.set_title_lbl = QLabel("COPILOT SENSITIVITY & PREFERENCES")
+        self.set_title_lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; color: {CHROME_WHITE.name()};")
+        vbox.addWidget(self.set_title_lbl)
 
-        sub = QLabel("Fine-tune closure thresholds, distraction intervals, and optical baseline tracking.")
-        sub.setStyleSheet("color: #94A3B8; font-size: 11px; margin-bottom: 8px;")
-        vbox.addWidget(sub)
+        self.set_desc_lbl = QLabel("Fine-tune closure thresholds, distraction intervals, language, and optical baseline tracking.")
+        self.set_desc_lbl.setStyleSheet("color: #94A3B8; font-size: 11px; margin-bottom: 8px;")
+        self.set_desc_lbl.setWordWrap(True)
+        vbox.addWidget(self.set_desc_lbl)
 
         # Slider 1: EAR
         row1 = QHBoxLayout()
-        lbl1 = QLabel("Eye Openness Sensitivity (EAR Threshold):")
-        lbl1.setStyleSheet("color: #E2E8F0; font-weight: bold; font-size: 11px;")
+        self.set_ear_lbl = QLabel("Eye Openness Sensitivity (EAR Threshold):")
+        self.set_ear_lbl.setStyleSheet("color: #E2E8F0; font-weight: bold; font-size: 11px;")
         self.val1_lbl = QLabel("0.24")
         self.val1_lbl.setStyleSheet("color: #00F2FE; font-weight: bold; font-family: Consolas; font-size: 12px;")
-        row1.addWidget(lbl1)
+        row1.addWidget(self.set_ear_lbl)
         row1.addStretch()
         row1.addWidget(self.val1_lbl)
         vbox.addLayout(row1)
@@ -1333,11 +1349,11 @@ class SentinelMainWindow(QMainWindow):
 
         # Slider 2: Distraction
         row2 = QHBoxLayout()
-        lbl2 = QLabel("Distraction Warning Threshold (Continuous Away):")
-        lbl2.setStyleSheet("color: #E2E8F0; font-weight: bold; font-size: 11px;")
+        self.set_dist_lbl = QLabel("Distraction Warning Threshold (Continuous Away):")
+        self.set_dist_lbl.setStyleSheet("color: #E2E8F0; font-weight: bold; font-size: 11px;")
         self.val2_lbl = QLabel("1.80s")
         self.val2_lbl.setStyleSheet("color: #F59E0B; font-weight: bold; font-family: Consolas; font-size: 12px;")
-        row2.addWidget(lbl2)
+        row2.addWidget(self.set_dist_lbl)
         row2.addStretch()
         row2.addWidget(self.val2_lbl)
         vbox.addLayout(row2)
@@ -1350,11 +1366,11 @@ class SentinelMainWindow(QMainWindow):
 
         # Slider 3: Micro-sleep
         row3 = QHBoxLayout()
-        lbl3 = QLabel("Micro-Sleep Alarm Trigger Time:")
-        lbl3.setStyleSheet("color: #E2E8F0; font-weight: bold; font-size: 11px;")
+        self.set_emerg_lbl = QLabel("Micro-Sleep Alarm Trigger Time:")
+        self.set_emerg_lbl.setStyleSheet("color: #E2E8F0; font-weight: bold; font-size: 11px;")
         self.val3_lbl = QLabel("2.00s")
         self.val3_lbl.setStyleSheet("color: #FF1E56; font-weight: bold; font-family: Consolas; font-size: 12px;")
-        row3.addWidget(lbl3)
+        row3.addWidget(self.set_emerg_lbl)
         row3.addStretch()
         row3.addWidget(self.val3_lbl)
         vbox.addLayout(row3)
@@ -1367,8 +1383,8 @@ class SentinelMainWindow(QMainWindow):
 
         # Button row
         btn_row = QHBoxLayout()
-        save_btn = QPushButton("SAVE SENSITIVITY PREFERENCES")
-        save_btn.setStyleSheet(f"""
+        self.save_btn = QPushButton("SAVE SENSITIVITY PREFERENCES")
+        self.save_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {COLOR_CYAN_GLOW.name()};
                 color: #07090E;
@@ -1381,11 +1397,11 @@ class SentinelMainWindow(QMainWindow):
                 color: #FFFFFF;
             }}
         """)
-        save_btn.clicked.connect(self._apply_settings)
-        btn_row.addWidget(save_btn, stretch=2)
+        self.save_btn.clicked.connect(self._apply_settings)
+        btn_row.addWidget(self.save_btn, stretch=2)
 
-        calib_btn2 = QPushButton("🎯 CALIBRATE RESTING GAZE")
-        calib_btn2.setStyleSheet("""
+        self.calib_btn2 = QPushButton("🎯 CALIBRATE RESTING GAZE")
+        self.calib_btn2.setStyleSheet("""
             QPushButton {
                 background: rgba(0, 242, 254, 0.15);
                 border: 1px solid #00F2FE;
@@ -1399,26 +1415,223 @@ class SentinelMainWindow(QMainWindow):
                 color: #FFFFFF;
             }
         """)
-        calib_btn2.clicked.connect(self._on_calibrate_clicked)
-        btn_row.addWidget(calib_btn2, stretch=1)
+        self.calib_btn2.clicked.connect(self._on_calibrate_clicked)
+        btn_row.addWidget(self.calib_btn2, stretch=1)
 
         vbox.addLayout(btn_row)
         vbox.addStretch()
         return page
 
+    def apply_language(self, lang_code: str):
+        """Switches UI text, typography, and full Qt RTL/LTR layout direction live."""
+        if not lang_code:
+            lang_code = "en"
+        self.lang = lang_code
+        rtl = is_rtl(lang_code)
+        ui_font = get_ui_font_family(lang_code)
+        mono_font = get_mono_font_family(lang_code)
+        ls_title = "0px" if rtl else "2px"
+        ls_sub = "0px" if rtl else "1.5px"
+        ls_btn = "0px" if rtl else "1px"
+        btn_align = "right" if rtl else "left"
+
+        # 1. Flip Qt Layout Direction globally + on MainWindow
+        direction = Qt.RightToLeft if rtl else Qt.LeftToRight
+        app = QApplication.instance()
+        if app is not None:
+            app.setLayoutDirection(direction)
+            app.setFont(QFont(ui_font, 10))
+        self.setLayoutDirection(direction)
+
+        # Keep language selector dropdown synchronized if apply_language was called programmatically
+        idx = self.lang_combo.findData(lang_code)
+        if idx >= 0 and self.lang_combo.currentIndex() != idx:
+            self.lang_combo.blockSignals(True)
+            self.lang_combo.setCurrentIndex(idx)
+            self.lang_combo.blockSignals(False)
+
+        # 2. Update root stylesheet with verified Arabic/Kurdish Sorani font
+        self.setStyleSheet(f"""
+            QMainWindow {{ background: {BG_OBSIDIAN}; }}
+            QWidget {{ color: #F1F5F9; font-family: '{ui_font}', sans-serif; }}
+            QLabel {{ font-size: 11px; }}
+            QFrame {{ border: none; }}
+        """)
+
+        # 3. Window & Top Bar
+        self.setWindowTitle(tr(lang_code, "window_title"))
+        self.title_lbl.setText(tr(lang_code, "brand_title"))
+        self.title_lbl.setStyleSheet(f"font-size: 15px; font-weight: bold; letter-spacing: {ls_title}; color: {CHROME_WHITE.name()};")
+        self.sub_lbl.setText(tr(lang_code, "brand_sub"))
+        self.sub_lbl.setStyleSheet(f"font-size: {'10px' if rtl else '8px'}; color: #64748B; letter-spacing: {ls_sub};")
+        self.shield_status_lbl.setText(tr(lang_code, "shield_active"))
+        self.cam_pill.setText(tr(lang_code, "cam_pill"))
+        if self.worker.device.type == "cuda":
+            import torch
+            gpu_short = torch.cuda.get_device_name(0).replace("NVIDIA GeForce ", "").replace(" Laptop GPU", "")
+            self.gpu_pill.setText(tr(lang_code, "gpu_pill_cuda", gpu=gpu_short))
+        else:
+            self.gpu_pill.setText(tr(lang_code, "gpu_pill_cpu"))
+        self.fps_lbl.setText(tr(lang_code, "fps_pill", fps="--"))
+
+        # 4. Left Rail (becomes Right Rail automatically in RTL!)
+        self.left_rail.setStyleSheet(f"""
+            QFrame {{
+                background: {BG_CHROME_PANEL};
+                border: 1px solid {BORDER_DARK};
+                border-radius: 8px;
+            }}
+            QPushButton {{
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 6px;
+                padding: 11px 12px;
+                text-align: {btn_align};
+                font-size: {'11px' if rtl else '10px'};
+                font-weight: bold;
+                letter-spacing: {ls_btn};
+                color: #94A3B8;
+            }}
+            QPushButton:hover {{
+                background: #1E293B;
+                color: #F8FAFC;
+                border-color: #334155;
+            }}
+            QPushButton:checked {{
+                background: rgba(0, 242, 254, 0.12);
+                border-color: {COLOR_CYAN_GLOW.name()};
+                color: {COLOR_CYAN_GLOW.name()};
+            }}
+        """)
+        self.dock_lbl.setText(tr(lang_code, "nav_dock"))
+        self.dock_lbl.setStyleSheet(f"font-size: {'10px' if rtl else '8px'}; font-weight: bold; letter-spacing: {ls_sub}; color: #475569; margin-bottom: 4px;")
+        self.btn_nav_hud.setText(tr(lang_code, "nav_hud"))
+        self.btn_nav_analytics.setText(tr(lang_code, "nav_analytics"))
+        self.btn_nav_model.setText(tr(lang_code, "nav_model"))
+        self.btn_nav_settings.setText(tr(lang_code, "nav_settings"))
+        self.tools_lbl.setText(tr(lang_code, "diag_controls"))
+        self.tools_lbl.setStyleSheet(f"font-size: {'10px' if rtl else '8px'}; font-weight: bold; letter-spacing: {ls_sub}; color: #475569; margin-bottom: 2px;")
+
+        self.btn_calib.setText(tr(lang_code, "btn_calib_gaze"))
+        self.btn_calib.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(0, 242, 254, 0.12);
+                border: 1px solid #00F2FE;
+                border-radius: 6px;
+                padding: 10px 10px;
+                text-align: center;
+                font-size: {'11px' if rtl else '9px'};
+                font-weight: bold;
+                letter-spacing: 0px;
+                color: #00F2FE;
+            }}
+            QPushButton:hover {{ background: rgba(0, 242, 254, 0.25); color: #FFFFFF; border-color: #38BDF8; }}
+            QPushButton:pressed {{ background: #00F2FE; color: #07090E; }}
+        """)
+        self.btn_test_audio.setText(tr(lang_code, "btn_test_alarm"))
+        self.btn_test_audio.setStyleSheet(f"background: rgba(245, 158, 11, 0.15); border: 1px solid #F59E0B; color: #F59E0B; text-align: center; border-radius: 6px; font-size: {'11px' if rtl else '9px'}; font-weight: bold; padding: 10px 10px;")
+        self.mute_check.setText(tr(lang_code, "btn_mute"))
+        self.mute_check.setStyleSheet(f"font-size: {'11px' if rtl else '9px'}; font-weight: bold; color: #94A3B8; padding: 4px;")
+
+        # 5. Right Panel Headers & Eye Labels
+        hdr_style = f"font-size: {'10px' if rtl else '8px'}; font-weight: bold; letter-spacing: {ls_sub}; color: #64748B; margin-top: 2px;"
+        for hdr, key in (
+            (self.sec_hdr_vigilance, "sec_vigilance"),
+            (self.sec_hdr_gaze, "sec_gaze"),
+            (self.sec_hdr_aperture, "sec_aperture"),
+            (self.sec_hdr_alarm, "sec_alarm_ring"),
+        ):
+            hdr.setText(tr(lang_code, key))
+            hdr.setStyleSheet(hdr_style)
+        self.lbl_left_eye_title.setText(tr(lang_code, "left_eye"))
+        self.lbl_right_eye_title.setText(tr(lang_code, "right_eye"))
+        self.lbl_l_state.setText(tr(lang_code, "eye_open_pct", pct=100))
+        self.lbl_r_state.setText(tr(lang_code, "eye_open_pct", pct=100))
+
+        # 6. Bottom Strip (uses verified RTL font in Arabic/Sorani so zero broken glyphs)
+        self.lbl_drive_time.setText(tr(lang_code, "drive_time", time="00:00:00"))
+        self.lbl_drive_time.setStyleSheet(f"font-family: '{mono_font}'; font-weight: bold; font-size: 11px; color: #38BDF8;")
+        self.lbl_blinks.setText(tr(lang_code, "blinks", total=0, bpm=0.0))
+        self.lbl_blinks.setStyleSheet(f"font-family: '{mono_font}'; font-weight: bold; font-size: 11px; color: #F1F5F9;")
+        self.lbl_microsleeps.setText(tr(lang_code, "drowsy_events", count=0))
+        self.lbl_microsleeps.setStyleSheet(f"font-family: '{mono_font}'; font-weight: bold; font-size: 11px; color: #F59E0B;")
+        self.lbl_distractions.setText(tr(lang_code, "distractions", count=0))
+        self.lbl_distractions.setStyleSheet(f"font-family: '{mono_font}'; font-weight: bold; font-size: 11px; color: #34D399;")
+        self.lbl_yawns.setText(tr(lang_code, "yawns_idle", count=0, mar=0.0))
+        self.lbl_yawns.setStyleSheet(f"font-family: '{mono_font}'; font-weight: bold; font-size: 11px; color: #F59E0B;")
+        self.lbl_fatigue_tier.setText(tr(lang_code, "fatigue_tier", tier=tr(lang_code, "tier_alert"), score=0))
+        self.lbl_fatigue_tier.setStyleSheet(f"font-family: '{mono_font}'; font-weight: bold; font-size: 11px; color: #38BDF8;")
+
+        # 7. Trip Safety Page
+        self.trip_title_lbl.setText(tr(lang_code, "trip_title"))
+        self.trip_desc_lbl.setText(tr(lang_code, "trip_desc"))
+        for t_lbl, t_key in self._trip_card_titles:
+            t_lbl.setText(tr(lang_code, t_key))
+            t_lbl.setStyleSheet(f"font-size: {'10px' if rtl else '9px'}; font-weight: bold; letter-spacing: {ls_btn}; color: #64748B;")
+        self.trip_card_blinks.setText(f"0.0 {tr(lang_code, 'unit_min')}")
+        self.trip_card_microsleeps.setText(tr(lang_code, "unit_events", count=0))
+        self.trip_card_distractions.setText(tr(lang_code, "unit_events", count=0))
+        self.trip_card_yawns.setText(tr(lang_code, "unit_yawns", count=0))
+        self.trip_card_focus.setText(translate_focus_state(lang_code, "FORWARD ROAD"))
+        for val_lbl, col_hex in (
+            (self.trip_card_time, "#38BDF8"), (self.trip_card_blinks, "#F1F5F9"),
+            (self.trip_card_microsleeps, "#FF1E56"), (self.trip_card_distractions, "#F59E0B"),
+            (self.trip_card_yawns, "#F59E0B"), (self.trip_card_score, "#34D399"),
+            (self.trip_card_alertness, "#10B981"), (self.trip_card_focus, "#00F2FE"),
+        ):
+            val_lbl.setStyleSheet(f"font-size: 18px; font-weight: bold; font-family: '{mono_font}'; color: {col_hex}; margin-top: 4px;")
+        self.trip_verdict_title_lbl.setText(tr(lang_code, "verdict_title"))
+        self.trip_verdict_title_lbl.setStyleSheet(f"font-size: {'11px' if rtl else '10px'}; font-weight: bold; letter-spacing: {ls_btn}; color: #38BDF8;")
+        self.trip_verdict_lbl.setText(tr(lang_code, "verdict_default"))
+        self.btn_export.setText(tr(lang_code, "btn_export_csv"))
+        self.export_status_lbl.setText(tr(lang_code, "export_ready"))
+
+        # 8. Guide Page
+        self.guide_title_lbl.setText(tr(lang_code, "guide_title"))
+        self.guide_desc_lbl.setText(tr(lang_code, "guide_desc"))
+        for t_lbl, p_lbl, t_key, p_key in self._guide_cards:
+            t_lbl.setText(tr(lang_code, t_key))
+            p_lbl.setText(tr(lang_code, p_key))
+
+        # 9. Settings Page
+        self.set_title_lbl.setText(tr(lang_code, "set_title"))
+        self.set_desc_lbl.setText(tr(lang_code, "set_desc"))
+        self.set_ear_lbl.setText(tr(lang_code, "set_ear_lbl"))
+        self.set_dist_lbl.setText(tr(lang_code, "set_dist_lbl"))
+        self.set_emerg_lbl.setText(tr(lang_code, "set_emerg_lbl"))
+        self.save_btn.setText(tr(lang_code, "btn_save_prefs"))
+        self.calib_btn2.setText(tr(lang_code, "btn_calib_rest"))
+
+        # 10. Propagate to custom QPainter widgets
+        self.camera_hud.set_language(lang_code)
+        self.vigilance_core.set_language(lang_code)
+        self.gaze_widget.set_language(lang_code)
+        self.emergency_timer_widget.set_language(lang_code)
+        self.vital_waveform.set_language(lang_code)
+
     def _apply_settings(self):
         ear_val = self.slider_ear.value() / 100.0
         dist_val = self.slider_dist.value() / 10.0
         emerg_val = self.slider_emerg.value() / 100.0
-        self.worker.update_sensitivity(ear_val, 0.60, 0.70, emerg_val, dist_val)
-        self.shield_status_lbl.setText("⚙ PREFERENCES APPLIED SUCCESSFULLY")
-        self.shield_status_lbl.setStyleSheet("background: rgba(16, 185, 129, 0.2); border: 1px solid #10B981; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #34D399;")
+        self.worker.update_sensitivity(ear_val, 0.60, 0.55, emerg_val, dist_val)
+        self.emergency_timer_widget.set_threshold(emerg_val)
+        self.shield_status_lbl.setText(tr(self.lang, "btn_saved_prefs"))
+        saved_style = "background: rgba(16, 185, 129, 0.2); border: 1px solid #10B981; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #34D399;"
+        self._set_style_cached(self.shield_status_lbl, "_last_shield_style", saved_style)
+
+    def _set_style_cached(self, widget: QWidget, cache_attr: str, style: str):
+        """Avoids redundant 30Hz Qt CSS repolishing when widget style hasn't changed."""
+        if getattr(self, cache_attr, None) != style:
+            setattr(self, cache_attr, style)
+            widget.setStyleSheet(style)
 
     @Slot(QImage, TelemetrySnapshot)
     def on_frame_received(self, q_img: QImage, tel: TelemetrySnapshot):
         try:
+            lang = self.lang
+            mono_font = get_mono_font_family(lang)
             self.camera_hud.update_frame(q_img, tel)
-            self.fps_lbl.setText(f"FPS: {tel.fps}")
+            self.fps_lbl.setText(tr(lang, "fps_pill", fps=tel.fps))
 
             # 1. Update Liquid Chrome Vigilance Core
             self.vigilance_core.set_alertness(tel.fatigue_score, tel.alert_level, tel.alert_reason)
@@ -1437,97 +1650,98 @@ class SentinelMainWindow(QMainWindow):
             self.bar_left_eye.setValue(tel.left_eye.aperture_pct)
             self.bar_right_eye.setValue(tel.right_eye.aperture_pct)
 
-            l_txt = "CLOSED" if tel.left_eye.state == "DROWSY" else f"{tel.left_eye.aperture_pct}% OPEN"
-            r_txt = "CLOSED" if tel.right_eye.state == "DROWSY" else f"{tel.right_eye.aperture_pct}% OPEN"
+            l_txt = tr(lang, "eye_closed") if tel.left_eye.state == "DROWSY" else tr(lang, "eye_open_pct", pct=tel.left_eye.aperture_pct)
+            r_txt = tr(lang, "eye_closed") if tel.right_eye.state == "DROWSY" else tr(lang, "eye_open_pct", pct=tel.right_eye.aperture_pct)
             l_col = "#FF1E56" if tel.left_eye.state == "DROWSY" else "#34D399"
             r_col = "#FF1E56" if tel.right_eye.state == "DROWSY" else "#34D399"
 
             self.lbl_l_state.setText(l_txt)
-            self.lbl_l_state.setStyleSheet(f"font-weight: bold; color: {l_col}; font-size: 11px;")
+            self._set_style_cached(self.lbl_l_state, "_last_l_style", f"font-weight: bold; color: {l_col}; font-size: 11px;")
             self.lbl_r_state.setText(r_txt)
-            self.lbl_r_state.setStyleSheet(f"font-weight: bold; color: {r_col}; font-size: 11px;")
+            self._set_style_cached(self.lbl_r_state, "_last_r_style", f"font-weight: bold; color: {r_col}; font-size: 11px;")
 
-            # 4. Update 2.0s Emergency Timer Ring
+            # 4. Update Emergency Timer Ring
             self.emergency_timer_widget.set_duration(tel.closure_duration, tel.is_closed)
 
-            # 5. Top Bar Shield Indicator
+            # 5. Top Bar Shield Indicator (cached stylesheet to eliminate 30Hz CSS repolish overhead)
             if tel.alert_level == 3:
                 if tel.alert_reason == "FACE_LOST_WHILE_DROWSY":
-                    self.shield_status_lbl.setText("● HAZARD: FACE LOST WHILE DROWSY (HEAD SLUMP)")
+                    self.shield_status_lbl.setText(tr(lang, "shield_face_lost_drowsy"))
                 elif tel.alert_reason == "EYE_DISTRACTION":
-                    self.shield_status_lbl.setText("● WARNING: EYES OFF ROAD (>1.8s)")
+                    self.shield_status_lbl.setText(tr(lang, "shield_eye_dist"))
                 elif tel.alert_reason == "DISTRACTION":
-                    self.shield_status_lbl.setText("● WARNING: HEAD TURNED AWAY (>1.8s)")
+                    self.shield_status_lbl.setText(tr(lang, "shield_head_dist"))
                 elif tel.alert_reason == "FATIGUE":
-                    self.shield_status_lbl.setText("● CRITICAL HAZARD: HIGH FATIGUE SCORE")
+                    self.shield_status_lbl.setText(tr(lang, "shield_fatigue"))
                 else:
-                    self.shield_status_lbl.setText("● HAZARD: CRITICAL MICRO-SLEEP")
-                self.shield_status_lbl.setStyleSheet("background: #FF1E56; color: white; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold;")
+                    self.shield_status_lbl.setText(tr(lang, "shield_microsleep"))
+                shield_style = "background: #FF1E56; color: white; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold;"
             elif tel.alert_reason in ("NO_FACE", "TRACKING_DROPOUT"):
-                self.shield_status_lbl.setText("● CAUTION: FACE TRACKING LOST — CHECK CAMERA")
-                self.shield_status_lbl.setStyleSheet("background: rgba(245, 158, 11, 0.25); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;")
+                self.shield_status_lbl.setText(tr(lang, "shield_no_face"))
+                shield_style = "background: rgba(245, 158, 11, 0.25); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;"
             elif tel.distraction_state == "LOOKING DOWN (PHONE)" or tel.eye_gaze_sector == "LOOKING DOWN (PHONE)":
-                self.shield_status_lbl.setText("● CAUTION: EYES GLANCING DOWN (PHONE?)")
-                self.shield_status_lbl.setStyleSheet("background: rgba(245, 158, 11, 0.25); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;")
+                self.shield_status_lbl.setText(tr(lang, "shield_phone"))
+                shield_style = "background: rgba(245, 158, 11, 0.25); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;"
             elif tel.alert_reason == "COFFEE_ADVISORY" or tel.is_yawning:
-                self.shield_status_lbl.setText(f"● ☕ REST ADVISORY: YAWNING DETECTED ({tel.yawn_count})")
-                self.shield_status_lbl.setStyleSheet("background: rgba(245, 158, 11, 0.25); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;")
+                self.shield_status_lbl.setText(tr(lang, "shield_yawn", count=tel.yawn_count))
+                shield_style = "background: rgba(245, 158, 11, 0.25); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;"
             elif tel.alert_level == 2:
-                self.shield_status_lbl.setText("● WARNING: EARLY FATIGUE DETECTED")
-                self.shield_status_lbl.setStyleSheet("background: rgba(245, 158, 11, 0.2); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;")
+                self.shield_status_lbl.setText(tr(lang, "shield_early_fatigue"))
+                shield_style = "background: rgba(245, 158, 11, 0.2); border: 1px solid #F59E0B; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #F59E0B;"
             elif tel.distraction_state == "MIRROR CHECK":
-                self.shield_status_lbl.setText("● SAFE GLANCE: CHECKING MIRROR")
-                self.shield_status_lbl.setStyleSheet("background: rgba(0, 242, 254, 0.15); border: 1px solid #00F2FE; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #00F2FE;")
+                self.shield_status_lbl.setText(tr(lang, "shield_mirror"))
+                shield_style = "background: rgba(0, 242, 254, 0.15); border: 1px solid #00F2FE; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #00F2FE;"
             else:
-                self.shield_status_lbl.setText("● SHIELD: ACTIVE & WATCHING")
-                self.shield_status_lbl.setStyleSheet("background: rgba(16, 185, 129, 0.15); border: 1px solid #10B981; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #34D399;")
+                self.shield_status_lbl.setText(tr(lang, "shield_active"))
+                shield_style = "background: rgba(16, 185, 129, 0.15); border: 1px solid #10B981; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold; color: #34D399;"
+            self._set_style_cached(self.shield_status_lbl, "_last_shield_style", shield_style)
 
             # 6. Bottom Strip Summary
             sec = int(tel.session_elapsed_sec)
             h_str = f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}"
-            self.lbl_drive_time.setText(f"DRIVE TIME: {h_str}")
-            self.lbl_blinks.setText(f"BLINKS: {tel.total_blinks} ({tel.blinks_per_min:.1f}/min)")
-            self.lbl_microsleeps.setText(f"DROWSY EVENTS: {tel.microsleep_events}")
-            self.lbl_distractions.setText(f"DISTRACTIONS: {tel.distraction_events}")
+            self.lbl_drive_time.setText(tr(lang, "drive_time", time=h_str))
+            self.lbl_blinks.setText(tr(lang, "blinks", total=tel.total_blinks, bpm=tel.blinks_per_min))
+            self.lbl_microsleeps.setText(tr(lang, "drowsy_events", count=tel.microsleep_events))
+            self.lbl_distractions.setText(tr(lang, "distractions", count=tel.distraction_events))
 
-            yawn_str = f"YAWNING ({tel.yawn_duration:.1f}s)" if tel.is_yawning else f"YAWNS: {tel.yawn_count} (MAR: {tel.mar:.2f})"
+            yawn_str = tr(lang, "yawns_active", dur=tel.yawn_duration) if tel.is_yawning else tr(lang, "yawns_idle", count=tel.yawn_count, mar=tel.mar)
             self.lbl_yawns.setText(yawn_str)
             tier_col = "#FF1E56" if tel.fatigue_tier == "CRITICAL" else ("#F59E0B" if tel.fatigue_tier == "MODERATE" else "#38BDF8")
-            self.lbl_fatigue_tier.setText(f"TIER: {tel.fatigue_tier} ({tel.composite_fatigue_score}/100)")
-            self.lbl_fatigue_tier.setStyleSheet(f"font-family: Consolas; font-size: 11px; font-weight: bold; color: {tier_col};")
+            self.lbl_fatigue_tier.setText(tr(lang, "fatigue_tier", tier=translate_tier(lang, tel.fatigue_tier), score=tel.composite_fatigue_score))
+            self._set_style_cached(self.lbl_fatigue_tier, "_last_tier_style", f"font-family: '{mono_font}'; font-size: 11px; font-weight: bold; color: {tier_col};")
 
             self.vital_waveform.add_sample(tel.fatigue_score)
 
             # 7. Trip Safety Telemetry Scoreboard Cards
             alertness_val = int(np.clip((1.0 - tel.fatigue_score) * 100, 0, 100))
             self.trip_card_time.setText(h_str)
-            self.trip_card_blinks.setText(f"{tel.blinks_per_min:.1f} / min")
-            self.trip_card_microsleeps.setText(f"{tel.microsleep_events} EVENTS")
-            self.trip_card_distractions.setText(f"{tel.distraction_events} EVENTS")
-            self.trip_card_yawns.setText(f"{tel.yawn_count} YAWNS")
+            self.trip_card_blinks.setText(f"{tel.blinks_per_min:.1f} {tr(lang, 'unit_min')}")
+            self.trip_card_microsleeps.setText(tr(lang, "unit_events", count=tel.microsleep_events))
+            self.trip_card_distractions.setText(tr(lang, "unit_events", count=tel.distraction_events))
+            self.trip_card_yawns.setText(tr(lang, "unit_yawns", count=tel.yawn_count))
             self.trip_card_score.setText(f"{tel.composite_fatigue_score} / 100")
             self.trip_card_alertness.setText(f"{alertness_val}% ({self.vigilance_core.status_title})")
-            self.trip_card_focus.setText(tel.distraction_state)
+            self.trip_card_focus.setText(translate_focus_state(lang, tel.distraction_state))
 
             if tel.alert_level == 3:
                 if tel.alert_reason == "FACE_LOST_WHILE_DROWSY":
-                    v_txt = "🚨 EMERGENCY HAZARD: Driver face lost during drowsiness (possible head slump)! Wake up immediately."
+                    v_txt = tr(lang, "verdict_face_lost_drowsy")
                 elif tel.alert_reason == "EYE_DISTRACTION":
-                    v_txt = "⚠ CRITICAL WARNING: Eyeballs diverted away from road! Refocus forward vision immediately."
+                    v_txt = tr(lang, "verdict_eye_dist")
                 elif tel.alert_reason == "DISTRACTION":
-                    v_txt = "⚠ CRITICAL WARNING: Head turned away from forward roadway for > 1.8 seconds!"
+                    v_txt = tr(lang, "verdict_head_dist")
                 else:
-                    v_txt = "🚨 EMERGENCY HAZARD: Micro-sleep detected! Pull over safely to rest immediately."
+                    v_txt = tr(lang, "verdict_microsleep")
             elif tel.alert_reason in ("NO_FACE", "TRACKING_DROPOUT"):
-                v_txt = "⚠ TRACKING DEGRADED: Face not visible in camera frame. Keep head centered in view."
+                v_txt = tr(lang, "verdict_no_face")
             elif tel.fatigue_tier == "MODERATE" or tel.is_yawning:
-                v_txt = f"☕ REST ADVISORY: Sluggish eyelid kinetics or yawning ({tel.yawn_count} yawns) detected. Plan a rest stop soon."
+                v_txt = tr(lang, "verdict_moderate", count=tel.yawn_count)
             elif tel.distraction_state == "MIRROR CHECK":
-                v_txt = "👁 SAFE DRIVING: Normal mirror check glance detected. Safe scanning window active."
+                v_txt = tr(lang, "verdict_mirror")
             elif tel.distraction_state == "LOOKING DOWN (PHONE)" or tel.eye_gaze_sector == "LOOKING DOWN (PHONE)":
-                v_txt = "📱 ATTENTION: Downward eye glance detected (phone / lap). Maintain eyes on road."
+                v_txt = tr(lang, "verdict_phone")
             else:
-                v_txt = "🛡 OPTIMAL VIGILANCE: Reaction speed and driver alertness in peak condition. Gaze centered on road."
+                v_txt = tr(lang, "verdict_optimal")
             self.trip_verdict_lbl.setText(v_txt)
 
             # 8. Black-Box Telemetry Recording (5 Hz Sampling for Euro NCAP EDR)
@@ -1560,8 +1774,8 @@ class SentinelMainWindow(QMainWindow):
 
     @Slot(str)
     def on_worker_error(self, err_msg: str):
-        self.shield_status_lbl.setText(f"CAMERA WARNING: {err_msg}")
-        self.shield_status_lbl.setStyleSheet("background: #FF1E56; color: white; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold;")
+        self.shield_status_lbl.setText(tr(self.lang, "cam_warning", err=err_msg))
+        self._set_style_cached(self.shield_status_lbl, "_last_shield_style", "background: #FF1E56; color: white; border-radius: 14px; padding: 5px 14px; font-size: 10px; font-weight: bold;")
 
 
 def main():

@@ -30,7 +30,12 @@ import torch
 import torch.nn as nn
 from torchvision import models
 
-from sentinel_engine import PerclosTracker, preprocess_eye_crop, downscale_preserving_aspect
+from sentinel_engine import (
+    PerclosTracker,
+    SentinelPipelineWorker,
+    preprocess_eye_crop,
+    downscale_preserving_aspect,
+)
 
 try:
     import mediapipe as mp
@@ -101,11 +106,11 @@ def build_convnext_model(weights_path: str = "drowsiness_model_convnext.pth", de
 # 2. EYE CROPPING VIA MEDIAPIPE FACE MESH
 # ============================================================================
 
-# Landmark indices for eyes in MediaPipe Face Mesh (468 landmarks):
-# Screen Right Eye (Subject's Left Eye):  [362, 385, 387, 263, 373, 380]
-# Screen Left Eye  (Subject's Right Eye): [33, 160, 158, 133, 153, 144]
-LEFT_EYE_INDICES = [362, 385, 387, 263, 373, 380]   # Subject's Left (Screen Right)
-RIGHT_EYE_INDICES = [33, 160, 158, 133, 153, 144]   # Subject's Right (Screen Left)
+# Landmark indices for eyes in MediaPipe Face Mesh (468 landmarks) on a MIRRORED webcam frame (cv2.flip(frame, 1)):
+# Image Left (x < 0.5)  = User's physical LEFT eye:  [33, 160, 158, 133, 153, 144]
+# Image Right (x > 0.5) = User's physical RIGHT eye: [362, 385, 387, 263, 373, 380]
+LEFT_EYE_INDICES = SentinelPipelineWorker.IMAGE_LEFT_EYE_INDICES
+RIGHT_EYE_INDICES = SentinelPipelineWorker.IMAGE_RIGHT_EYE_INDICES
 
 
 def extract_eye_crop(frame: np.ndarray, landmarks, indices: list, pad_scale: float = 0.22):
@@ -190,6 +195,8 @@ def main():
     model, device = build_convnext_model(checkpoint_file, device)
     is_cuda = (device.type == "cuda")
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+    norm_mean = torch.tensor([0.485, 0.456, 0.406], device=device, dtype=torch.float32).view(1, 3, 1, 1)
+    norm_std = torch.tensor([0.229, 0.224, 0.225], device=device, dtype=torch.float32).view(1, 3, 1, 1)
 
     # MediaPipe Face Mesh
     mp_face_mesh = mp.solutions.face_mesh
@@ -216,12 +223,23 @@ def main():
     CLASS_OPEN = 1
 
     # ------------------------------------------------------------------------
-    # State Tracking: Rolling 60s Time-Weighted PERCLOS & Alarms (Monotonic)
+    # State Tracking: Rolling 60s Time-Weighted PERCLOS, Blinks & Phone Gaze
     # ------------------------------------------------------------------------
     perclos_tracker = PerclosTracker(window_sec=60.0, min_coverage_sec=30.0)
     closure_start_time = None
+    last_closed_ts = None
     continuous_closed_sec = 0.0
     perclos_pct = 0.0
+    total_blinks = 0
+    last_blink_ms = 0.0
+    MAX_NORMAL_BLINK_SEC = 0.45
+
+    # Phone / Downward-Glance Distraction Tracking
+    gaze_v_smooth = 0.0
+    phone_start_time = None
+    phone_glance_sec = 0.0
+    phone_hold_until = 0.0
+    PHONE_DISTRACTION_THRESHOLD_SEC = 1.8
 
     total_alarm_events = 0
     last_alarm_time = -999.0
@@ -289,7 +307,9 @@ def main():
             right_conf = 0.0
             overall_state = "NO FACE"
             is_closed_frame = False
+            is_phone_glance = False
             pred_class = CLASS_OPEN
+            head_pitch = 0.0
 
             crop_l_bgr = None
             crop_r_bgr = None
@@ -297,25 +317,45 @@ def main():
             if results.multi_face_landmarks:
                 landmarks = results.multi_face_landmarks[0].landmark
 
-                # Extract crops for both eyes
+                # Head pitch & optical vertical gaze (explicitly accounting for cv2.flip(frame, 1))
+                head_pitch, _, _ = SentinelPipelineWorker._estimate_head_pose(landmarks, w, h, mirrored=True)
+                ear_l = SentinelPipelineWorker._calculate_ear(landmarks, LEFT_EYE_INDICES, w, h)
+                ear_r = SentinelPipelineWorker._calculate_ear(landmarks, RIGHT_EYE_INDICES, w, h)
+                _, l_gv, _, r_gv = SentinelPipelineWorker._calculate_eye_gaze_offsets(landmarks, w, h, mirrored=True)
+                raw_gv = 0.5 * (l_gv + r_gv)
+
+                eyes_open_for_gaze = min(ear_l, ear_r) > 0.12
+                if eyes_open_for_gaze:
+                    alpha_g = 1.0 - math.exp(-min(dt, 0.25) / 0.10)
+                    gaze_v_smooth = (1.0 - alpha_g) * gaze_v_smooth + alpha_g * raw_gv
+
+                is_phone_glance = (
+                    (head_pitch > 13.0 and gaze_v_smooth > 0.28)
+                    or (head_pitch > 19.0)
+                    or (eyes_open_for_gaze and gaze_v_smooth > 0.38)
+                )
+                if is_phone_glance:
+                    phone_hold_until = curr_time + 0.60
+                is_downward_glance = is_phone_glance or (curr_time < phone_hold_until and head_pitch > 11.0)
+
+                # Extract crops for both eyes (mirrored: Image Left = Left Eye, Image Right = Right Eye)
                 crop_l, box_l = extract_eye_crop(frame, landmarks, LEFT_EYE_INDICES)
                 crop_r, box_r = extract_eye_crop(frame, landmarks, RIGHT_EYE_INDICES)
 
                 if crop_l is not None and crop_r is not None:
                     detected_eyes = True
-                    crop_l_bgr = crop_l.copy()
-                    crop_r_bgr = crop_r.copy()
+                    crop_l_bgr = crop_l
+                    crop_r_bgr = crop_r
 
                     # Fast OpenCV/NumPy MRL-aligned preprocessing (Gray + CLAHE + 224x224) + FP16 GPU
                     proc_l = preprocess_eye_crop(crop_l, size=224, clahe=clahe)
                     proc_r = preprocess_eye_crop(crop_r, size=224, clahe=clahe)
                     b_np = np.stack([proc_l, proc_r])
 
-                    batch = torch.from_numpy(b_np).permute(0, 3, 1, 2).float().div_(255.0)
-                    batch[:, 0].sub_(0.485).div_(0.229)
-                    batch[:, 1].sub_(0.456).div_(0.224)
-                    batch[:, 2].sub_(0.406).div_(0.225)
-                    batch = batch.to(device, non_blocking=is_cuda)
+                    batch = torch.from_numpy(b_np).permute(0, 3, 1, 2).to(
+                        device, dtype=torch.float32, non_blocking=is_cuda
+                    )
+                    batch.div_(255.0).sub_(norm_mean).div_(norm_std)
 
                     with torch.inference_mode():
                         if is_cuda:
@@ -325,10 +365,14 @@ def main():
                             outputs = model(batch)
                         probs = torch.softmax(outputs, dim=1).cpu().numpy()
 
+                    # When looking down at phone, require stronger CNN closed confidence (0.72)
+                    # so drooping downward eyelids don't trigger false closed-eye detections
+                    close_prob_thresh = 0.72 if is_downward_glance else 0.50
+
                     # Left Eye: [P(Close), P(Open)]
                     p_l_close = float(probs[0, CLASS_CLOSE])
                     p_l_open = float(probs[0, CLASS_OPEN])
-                    if p_l_close > 0.5:
+                    if p_l_close > close_prob_thresh:
                         left_state = "CLOSED"
                         left_conf = p_l_close * 100.0
                     else:
@@ -338,7 +382,7 @@ def main():
                     # Right Eye: [P(Close), P(Open)]
                     p_r_close = float(probs[1, CLASS_CLOSE])
                     p_r_open = float(probs[1, CLASS_OPEN])
-                    if p_r_close > 0.5:
+                    if p_r_close > close_prob_thresh:
                         right_state = "CLOSED"
                         right_conf = p_r_close * 100.0
                     else:
@@ -351,6 +395,8 @@ def main():
 
                     if is_closed_frame:
                         overall_state = "EYES CLOSED"
+                    elif is_phone_glance:
+                        overall_state = "LOOKING DOWN (PHONE)"
                     elif left_state == "CLOSED" or right_state == "CLOSED":
                         overall_state = "EYES OPEN (Asymmetric Glance)"
                     else:
@@ -380,18 +426,36 @@ def main():
                 # 1. Update rolling 60-second time-weighted PERCLOS tracker
                 perclos_pct = perclos_tracker.update(curr_time, is_closed_frame)
 
-                # 2. Continuous eye closure tracking
+                # 2. Continuous eye closure & crisp natural blink tracking
                 if is_closed_frame:
                     if closure_start_time is None:
                         closure_start_time = curr_time
+                    last_closed_ts = curr_time
                     continuous_closed_sec = curr_time - closure_start_time
                 else:
+                    if closure_start_time is not None:
+                        end_ts = last_closed_ts if last_closed_ts is not None else closure_start_time
+                        blink_dur = max(0.0, end_ts - closure_start_time) + min(dt, 0.05) * 0.5
+                        if 0.05 <= blink_dur <= MAX_NORMAL_BLINK_SEC:
+                            total_blinks += 1
+                            last_blink_ms = round(blink_dur * 1000.0, 1)
                     closure_start_time = None
+                    last_closed_ts = None
                     continuous_closed_sec = 0.0
+
+                # 2b. Phone / Downward-Glance Distraction Timer
+                if is_phone_glance and not is_closed_frame:
+                    if phone_start_time is None:
+                        phone_start_time = curr_time
+                    phone_glance_sec = curr_time - phone_start_time
+                else:
+                    phone_start_time = None
+                    phone_glance_sec = 0.0
 
                 # 3. Alarm trigger conditions:
                 #    - Eyes continuously closed for >= 2.0 seconds, OR
-                #    - PERCLOS > 35% over the 60s window (after 30s warm-up coverage)
+                #    - PERCLOS > 35% over the 60s window (after 30s warm-up coverage), OR
+                #    - Phone / downward distraction >= 1.8 seconds
                 alarm_condition = False
                 current_reason = ""
 
@@ -401,6 +465,9 @@ def main():
                 elif perclos_tracker.ready and perclos_pct > PERCLOS_THRESHOLD_PCT:
                     alarm_condition = True
                     current_reason = f"PERCLOS > {PERCLOS_THRESHOLD_PCT:.0f}% ({perclos_pct:.1f}%)"
+                elif phone_glance_sec >= PHONE_DISTRACTION_THRESHOLD_SEC:
+                    alarm_condition = True
+                    current_reason = f"PHONE DISTRACTION >= {PHONE_DISTRACTION_THRESHOLD_SEC:.1f}s ({phone_glance_sec:.1f}s)"
 
                 # 4. Debounced 5-second cooldown
                 if alarm_condition:
@@ -556,6 +623,8 @@ def main():
             # Status Indicator
             if "CLOSED" in overall_state:
                 status_color = (0, 50, 255)   # Red
+            elif "PHONE" in overall_state:
+                status_color = (0, 180, 255)  # Amber
             elif "OPEN" in overall_state:
                 status_color = (0, 230, 50)   # Green
             else:
@@ -563,20 +632,20 @@ def main():
 
             cv2.putText(
                 frame, f"SENTINEL // {overall_state}",
-                (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.75, status_color, 2
+                (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.72, status_color, 2
             )
 
             # Live Metrics Tag
             perclos_color = (0, 50, 255) if perclos_pct > PERCLOS_THRESHOLD_PCT else (200, 200, 200)
             metrics_tag = (
                 f"PERCLOS: {perclos_pct:.1f}% | "
-                f"Closed: {continuous_closed_sec:.1f}s | "
+                f"Blinks: {total_blinks} ({last_blink_ms:.0f}ms) | "
                 f"Alarms: {total_alarm_events} | "
                 f"{fps:.1f} FPS"
             )
             cv2.putText(
                 frame, metrics_tag,
-                (w - 530, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.50, perclos_color, 1
+                (w - 580, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.48, perclos_color, 1
             )
 
             # 2. Active Alarm Visual Flash (lasts 2.5s after alarm)
@@ -710,15 +779,16 @@ def main():
                     cv2.rectangle(thumb_r, (0, 0), (thumb_size - 1, thumb_size - 1), color_r, 2)
                     cv2.rectangle(thumb_l, (0, 0), (thumb_size - 1, thumb_size - 1), color_l, 2)
 
+                    # Place L Eye on left slot, R Eye on right slot to match mirrored video
                     inset_y = h - thumb_size - 25
-                    inset_x_r = w - (2 * thumb_size) - 30
-                    inset_x_l = w - thumb_size - 20
+                    inset_x_l = w - (2 * thumb_size) - 30
+                    inset_x_r = w - thumb_size - 20
 
-                    frame[inset_y:inset_y + thumb_size, inset_x_r:inset_x_r + thumb_size] = thumb_r
                     frame[inset_y:inset_y + thumb_size, inset_x_l:inset_x_l + thumb_size] = thumb_l
+                    frame[inset_y:inset_y + thumb_size, inset_x_r:inset_x_r + thumb_size] = thumb_r
 
-                    cv2.putText(frame, "R Eye", (inset_x_r + 5, inset_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1)
                     cv2.putText(frame, "L Eye", (inset_x_l + 5, inset_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1)
+                    cv2.putText(frame, "R Eye", (inset_x_r + 5, inset_y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1)
                 except Exception:
                     pass
 
